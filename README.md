@@ -39,8 +39,8 @@ The same plugin is also shipped in the
 [multi-agent playbook](https://github.com/xuio/claude-code-multi-agent-playbook/tree/main/plugins/self-compact)
 repository. Install it from one place only: both copies register the same tools.
 
-Requires a Claude Code build with the plugin mods API (function hooks). Version 0.6.2 passes
-`claude plugin test` on 2.1.301 and type-checks against the 2.1.321 API. The API is early
+Requires a Claude Code build with the plugin mods API (function hooks). Version 0.7.0 passes
+`claude plugin test` on 2.1.301 and type-checks against the 2.1.325 API. The API is early
 access and may change between releases.
 
 ## Use
@@ -158,6 +158,56 @@ the size after a compaction (the `/compact` path), the next turn's size decides.
 recorded in the history like any self-compaction, but `burstLimit`, `minIntervalMinutes` and
 `minContextTokens` never refuse it.
 
+### A reminder point per chat
+
+`remindAtTokens` is one value for every chat. A chat can have its own reminder point, which
+replaces the option in that chat only: a long coordinator chat can be reminded earlier, a short
+one later or not at all. Type the command in the chat it is meant for:
+
+| You type | What happens |
+| --- | --- |
+| `/compact-reminder` | Shows the reminder point in force in this chat, whether it is the chat's own or the option, and (where the host reports it) how full the context is. Nothing changes. |
+| `/compact-reminder 150k` | Sets this chat's reminder point to 150,000 tokens. `150000`, `150,000` and `0.15m` mean the same. A bare number below 1,000 counts thousands: `150` is 150k. The smallest point is 10k tokens: a size below that (`1500`, `1.5k`) is taken for a typing error and changes nothing. |
+| `/compact-reminder off` | No reminder in this chat, whatever the option says. |
+| `/compact-reminder default` | Removes the chat's own value. The option applies again. |
+| `/compact-reminder on` | Undoes `off`: the option applies again. With any other point in force it changes nothing and shows that point. |
+
+Anything else changes nothing and is answered with the usage. The answer to a change names the
+resulting value and the option's value for the other chats. Where the host reports the context
+size, the answer names it too, and it says so when the new point is at or above the context
+window (the reminder may then never come). The
+command is registered to run at once, so it does not wait for a running turn to end, and it
+works while a compaction request waits.
+
+You can also ask Claude. It has the tool `mcp__self-compact__compaction_reminder` with one
+field, `at`: a size, `off`, `on` or `default`; left out, the tool only reads the value in force. The
+tool's description tells Claude to change the value only when you ask for it in that chat, and
+a change Claude makes shows up as a toast. Only the main agent can call it: a sub-agent's call
+is refused. While a compaction request waits, it is refused like any other tool.
+
+How the value behaves:
+
+- It holds for **one chat**. It is kept in the plugin's store under the chat's session id, so
+  it comes back when the chat is resumed, after a restart and after a plugin reload. Another
+  chat never sees it, and a chat the host gives a new session id (a fork, for example) starts
+  with the option's value.
+- It works with the option off: with `remindAtTokens: 0`, one chat can still switch a reminder
+  on for itself.
+- After a change the next tool result or prompt is checked against the new point. Set it below
+  the current context size and the reminder comes right away.
+- The entries of chats not used for 180 days are removed, each time some chat sets a value. A
+  chat keeps its entry when it is started or resumed, and then used, at least once in that
+  time: the first prompt, tool call of the main agent or `/compact-reminder` after the chat is
+  started or resumed renews the entry (at most once a day). Opening the chat alone does not
+  count.
+- Two changes that overlap (you type the command while a change Claude made is still being
+  written) are taken and written in the order they came, so the later one is what is kept.
+- If the store cannot be written, the value holds until the session restarts or the plugin
+  reloads, and the answer says so.
+
+Only the reminder point has a value per chat. `autoCompactAtTokens` and every other option stay
+one value for all chats.
+
 ## Options
 
 Set with `/config` (or `pluginConfigs` in `settings.json`):
@@ -167,7 +217,7 @@ Set with `/config` (or `pluginConfigs` in `settings.json`):
 | `alwaysInstructions` | empty | Added to the summarizer's instructions on every self-compaction. |
 | `alwaysCarry` | empty | Placed verbatim after the summary on every self-compaction, e.g. `Re-read docs/HANDOFF.md before continuing.` |
 | `instructionsFile` | empty | A file whose text is added to the summary instructions, after `alwaysInstructions`. See "The instructions file" below. |
-| `remindAtTokens` | 0 | From this context size on, remind the main agent to request a compaction: once per turn, and again after every 20k tokens of growth within a turn. 0 = off. |
+| `remindAtTokens` | 0 | From this context size on, remind the main agent to request a compaction: once per turn, and again after every 20k tokens of growth within a turn. 0 = off. One chat can have its own value: `/compact-reminder` (see "A reminder point per chat"). |
 | `autoCompactAtTokens` | 0 | From this context size on, compact by itself at the end of a turn when no request waits. 0 = off. |
 | `blockToolsAfterRequest` | true | While a request waits, refuse the main agent's other tool calls. `false`: only remind. |
 | `allowAfterRequest` | empty | Tool names, separated by commas, that stay allowed while a request waits. A trailing `*` matches a prefix: `SendMessage, mcp__notes__*`. |
@@ -260,6 +310,12 @@ The log is a debugging aid, not a record.
 
 ## Changes since 0.3.2
 
+**0.7.0: a reminder point per chat.** `remindAtTokens` was one value for every chat. A chat
+can now have its own: type `/compact-reminder 150k`, `off` or `default`, or ask Claude, which
+has the tool `compaction_reminder` for it. The value is kept under the chat's session id and
+comes back when the chat is resumed (see "A reminder point per chat"). A chat that sets no
+value behaves as before.
+
 **0.6.2: a prompt that was sent is not dropped for earlier tool calls.** A sent prompt can wait
 behind another turn. The plugin then counted every tool call since the compaction again: a
 turn of 9 calls, then one call in the next turn, dropped a prompt it had just decided to send,
@@ -311,10 +367,10 @@ often did not.
   vanished without a word; Claude could believe its context had been compacted.
 - **Log lines carry the session id**, and one session's lines no longer overwrite each other.
 
-All of this is covered by the tests in `hooks/register.test.ts` (78 tests). At the time of
-writing they had not yet run in a long live session; ending a turn from the plugin, the
-reminder, the plugin's own compaction and the instructions file in particular have only run in
-the test engine.
+All of this is covered by the tests in `hooks/register.test.ts` (104 tests). The reminder at
+`remindAtTokens` has since run in live sessions. Ending a turn from the plugin, the plugin's
+own compaction, the instructions file and the reminder point per chat have only run in the
+test engine.
 
 ## Develop
 

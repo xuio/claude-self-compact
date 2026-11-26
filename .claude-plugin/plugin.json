@@ -1,6 +1,6 @@
 {
   "name": "self-compact",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "Lets Claude compact its own context (a real /compact: the chat history stays visible), carry text verbatim across it and resume itself",
   "author": {
     "name": "Moritz Hoffmann",
@@ -64,7 +64,7 @@
     "remindAtTokens": {
       "type": "number",
       "title": "Remind Claude to compact from this context size, in tokens",
-      "description": "From this context size on, a one-line note asks the main agent to finish the step in hand and call request_compaction: once per turn (beside a tool result, or the prompt that starts the turn), and again within a long turn after every 20,000 tokens of growth. Only where the host reports the size. 0 = off (the default).",
+      "description": "From this context size on, a one-line note asks the main agent to finish the step in hand and call request_compaction: once per turn (beside a tool result, or the prompt that starts the turn), and again within a long turn after every 20,000 tokens of growth. Only where the host reports the size. 0 = off (the default). This is the value for every chat; one chat can have its own with /compact-reminder (see the README).",
       "default": 0
     },
     "autoCompactAtTokens": {

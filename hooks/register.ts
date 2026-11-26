@@ -68,6 +68,15 @@ import type { EngineInterface as Engine, Register, SessionMessage } from 'claude
 //     above the threshold, until the context has been below it once;
 //   - instructionsFile: a file whose text joins alwaysInstructions on every
 //     compaction the plugin starts or sees, read fresh each time.
+//
+// The reminder point can differ per chat. remindAtTokens is the default for every
+// chat; a chat's own value replaces it there (0 = no reminder in that chat) and is
+// kept in $.store under the session id, so it comes back when the chat is resumed.
+// The person sets it with /compact-reminder <tokens | off | on | default>, or asks
+// Claude, which has the compaction_reminder tool for it (main agent only, and
+// refused like any other tool while a request waits). After a change the next tool
+// result or prompt is checked against the new point. A chat's value goes when the
+// chat was not used for CHAT_KEEP_MS.
 // Every decision is logged to ~/.claude/self-compact/mod.log with the session id.
 // Only failures show in the transcript; routine steps go to the debug log.
 
@@ -75,6 +84,9 @@ const TOOL = 'request_compaction'
 const FULL = 'mcp__self-compact__request_compaction'
 const CANCEL = 'cancel_compaction'
 const CANCEL_FULL = 'mcp__self-compact__cancel_compaction'
+const POINT = 'compaction_reminder'
+const POINT_FULL = 'mcp__self-compact__compaction_reminder'
+const COMMAND = 'compact-reminder'
 const RETRIES = 120
 const RETRY_MS = 1000
 const MAX_TEXT = 8000
@@ -86,6 +98,10 @@ const AUTO_KEY = 'autoAt' // when this session last compacted by itself
 const AUTO_GAP_MS = 10 * 60_000
 const REMIND_STEP = 20_000 // within one turn the reminder comes again after this much growth
 const DAY_MS = 24 * 3600_000
+const CHAT_KEY = 'remind:' // + session id: that chat's own reminder point, { tokens, at }
+const CHAT_KEEP_MS = 180 * DAY_MS // a chat's own reminder point goes when the chat was not used this long
+const MAX_POINT = 100_000_000 // a reminder point above this is taken for a typing error
+const MIN_POINT = 10_000 // and so is one below this (0 = no reminder is said with `off`)
 const IDLE = '(idle)'
 const SETTLE_MS = 1500 // how long the resume prompt waits for another turn to start first
 const STALL_MS = 10 * 60_000 // a held resume prompt is decided after this long without a main-loop tool call
@@ -147,6 +163,11 @@ let openTurn: string | undefined // the main loop's running turn (a sub-agent's 
 let lost: string | undefined   // why the last request did not end in a compaction, until the model is told
 let reminded: string | undefined // the turn that got the remindAtTokens note (IDLE until its turn starts)
 let remindedAt = 0             // the context size that note named
+// This chat's own reminder point as the store holds it (`tokens` undefined: none, the option applies).
+let chat: { session: string; tokens?: number } | undefined
+let chatSeq = 0                // counted up each time this chat's reminder point is set or removed
+let chatWrites: Promise<unknown> = Promise.resolve() // the store writes of chat entries, one after another
+let chatChanges: Promise<unknown> = Promise.resolve() // the changes of this chat's point, one after another
 let autoUnmeasured = false     // an own compaction ran and its result size is not known yet
 let autoHeld = false           // an own compaction left the context above the threshold
 let resume: Resume | undefined // the resume prompt of the last compaction, held back or sent
@@ -206,15 +227,16 @@ const SUBAGENT_REFUSAL =
   'is filling up, write your state to your notes file, report to the agent that started you ' +
   'and end your turn.'
 
-// Beside a tool result or a prompt, from remindAtTokens on: once per turn, and
-// `again` in the same turn after the context grew by REMIND_STEP.
-const remindNote = (tokens: number, again: boolean) =>
+// Beside a tool result or a prompt, from the reminder point on (`point`: its size,
+// and whether it is this chat's own): once per turn, and `again` in the same turn
+// after the context grew by REMIND_STEP.
+const remindNote = (tokens: number, again: boolean, point: { tokens: number; own: boolean }) =>
   (again
     ? `self-compact: your context has grown to ${kilo(tokens)} tokens and no compaction is ` +
-      `requested (reminder point ${kilo(cfg.remindAt)}). Write durable state to files now, then ` +
+      `requested (${point.own ? "this chat's " : ''}reminder point ${count(point.tokens)}). Write durable state to files now, then ` +
       'call request_compaction with your carry and next step, and end the turn.'
-    : `self-compact: your context holds ${kilo(tokens)} tokens, past the reminder point of ` +
-      `${kilo(cfg.remindAt)}. Finish the step in hand, write durable state to files, and call ` +
+    : `self-compact: your context holds ${kilo(tokens)} tokens, past ${point.own ? "this chat's" : 'the'} reminder point of ` +
+      `${count(point.tokens)}. Finish the step in hand, write durable state to files, and call ` +
       'request_compaction as the last action of this turn.') +
   (!cfg.autoAt
     ? ''
@@ -243,6 +265,47 @@ const join = (...parts: (string | undefined)[]) =>
 
 const span = (ms: number) => (ms < 90_000 ? `${Math.ceil(ms / 1000)} s` : `${Math.ceil(ms / 60_000)} min`)
 const kilo = (n: number) => `${Math.round(n / 1000)}k`
+// A size a person set, exactly: 150k, or 1,500 where it is not a round thousand.
+const count = (n: number) => (n % 1000 === 0 ? `${n / 1000}k` : String(n).replace(/\B(?=(\d{3})+$)/g, ','))
+
+// What `/compact-reminder <text>` or the tool's `at` asks for: show the reminder point,
+// remove this chat's own one, switch it back on after `off`, or set it (0 = no reminder
+// in this chat). `small`: a size below MIN_POINT, `bad`: not a size at all.
+type Wish = { show: true } | { clear: true } | { on: true } | { tokens: number } | { small: number } | { bad: string }
+
+// "150k", "0.15m", "150000", "150,000" and "150.000" are 150,000 tokens; a bare number
+// below 1,000 counts thousands ("150"), since no reminder point is that small. What comes
+// out below MIN_POINT is not taken ("1500", "1.5k", "5"): a dropped zero or a mistyped unit.
+function parsePoint(given: string | undefined): Wish {
+  const text = (given ?? '').trim().toLowerCase().replace(/\s*tokens?$/, '').trim()
+  if (!text || text === 'show' || text === 'status') return { show: true }
+  if (['default', 'reset', 'clear', 'global', 'unset'].includes(text)) return { clear: true }
+  if (text === 'on') return { on: true }
+  if (['off', 'none', 'never'].includes(text)) return { tokens: 0 }
+  let n: number | undefined
+  const unit = /^(\d+(?:[.,]\d+)?)\s*([km])$/.exec(text)
+  if (unit) n = Math.round(Number((unit[1] ?? '').replace(',', '.')) * (unit[2] === 'k' ? 1e3 : 1e6))
+  else if (/^\d{1,3}(?:[.,_' ]\d{3})+$/.test(text)) n = Number(text.replace(/\D/g, ''))
+  else if (/^\d+$/.test(text)) n = Number(text) < 1000 ? Number(text) * 1000 : Number(text)
+  if (n === undefined || !Number.isFinite(n) || n > MAX_POINT) return { bad: (given ?? '').trim().slice(0, 40) }
+  if (n > 0 && n < MIN_POINT) return { small: n }
+  return { tokens: n }
+}
+
+const HOW = {
+  command:
+    'Use /compact-reminder 150k (or 150000) to set the context size from which Claude is ' +
+    'reminded to compact, in this chat only; `off` for no reminder in this chat (`on` undoes ' +
+    'it); `default` to go back to the remindAtTokens option; no argument to see the value in force.',
+  tool:
+    'Give `at` as a context size ("150k", "150000"), "off" (no reminder in this chat; "on" ' +
+    'undoes it) or "default" (back to the remindAtTokens option), or leave it out to read the ' +
+    'value in force.',
+} as const
+
+const POINT_SUBAGENT =
+  'Refused: only the main agent can use this tool, because the reminder point belongs to the ' +
+  'MAIN conversation and not to yours. You are a sub-agent; nothing was changed.'
 
 const carryMessage = (text: string): SessionMessage => ({
   role: 'user',
@@ -390,16 +453,193 @@ async function markAuto($: Engine) {
 
 // The remindAtTokens note for `turn`, or undefined: once per turn, and again in
 // the same turn each time the context has grown by REMIND_STEP since the last note.
-async function reminder($: Engine, turn: string) {
-  if (!cfg.remindAt) return undefined
-  const context = await contextNow($)
-  if (!context || context.tokens < cfg.remindAt) return undefined
+async function reminder($: Engine, turn: string): Promise<string | undefined> {
+  const seq = chatSeq
+  const point = await remindPoint($)
+  const context = point.tokens ? await contextNow($) : undefined
+  // The chat's point was set or removed while this check waited: check against the new one.
+  if (seq !== chatSeq) return reminder($, turn)
+  if (!context || context.tokens < point.tokens) return undefined
   const again = reminded === turn
   if (again && context.tokens < remindedAt + REMIND_STEP) return undefined
   reminded = turn
   remindedAt = context.tokens
-  await log($, `reminded${again ? ' again' : ''}: context ${context.tokens} tokens, remindAtTokens ${cfg.remindAt} (turn ${turn})`)
-  return remindNote(context.tokens, again)
+  await log($, `reminded${again ? ' again' : ''}: context ${context.tokens} tokens, ${point.own ? "this chat's reminder point" : 'remindAtTokens'} ${point.tokens} (turn ${turn})`)
+  // Or while that line was written: the note would name a point that is no longer in force.
+  if (seq !== chatSeq) {
+    await log($, `that note is not given: this chat's reminder point changed meanwhile (turn ${turn})`)
+    return reminder($, turn)
+  }
+  return remindNote(context.tokens, again, point)
+}
+
+// A stored chat entry, or undefined when the store holds none (or something else).
+const chatEntry = (kept: unknown) => {
+  const e = kept as { tokens?: unknown; at?: unknown } | null | undefined
+  return e && typeof e.tokens === 'number' && Number.isFinite(e.tokens) && e.tokens >= 0
+    ? { tokens: e.tokens, at: typeof e.at === 'number' ? e.at : 0 }
+    : undefined
+}
+
+// This chat's own reminder point: a number of tokens (0 = no reminder here), or
+// undefined when the chat has none and the remindAtTokens option applies. Read from
+// the store once per session and module load.
+async function chatPoint($: Engine): Promise<number | undefined> {
+  const session = await $.session.id()
+  if (chat?.session === session) return chat.tokens
+  let kept: unknown
+  let now: number
+  try {
+    kept = await $.store.get(CHAT_KEY + session)
+    now = await $.clock.now()
+  } catch {
+    return undefined // not noted: the next check reads the store again
+  }
+  // Set by the command or the tool while the store was read: that value stands. Nothing
+  // is awaited from here to the queued write below, so an older value never lands after a new one.
+  if (chat?.session === session) return chat.tokens
+  const entry = chatEntry(kept)
+  chat = { session, tokens: entry?.tokens }
+  // A chat in use keeps its entry (see pruneChats).
+  if (entry && now - entry.at > DAY_MS) {
+    await chatWrite(() => $.store.set(CHAT_KEY + session, { tokens: entry.tokens, at: now })).catch(() => {})
+  }
+  // A change may have come while that write waited.
+  return chat?.session === session ? chat.tokens : entry?.tokens
+}
+
+// Writes of chat entries go to the store one after another, in the order they were
+// asked for: a `default` that comes while a set is still being written is written last.
+function chatWrite<T>(write: () => Promise<T>): Promise<T> {
+  const done = chatWrites.then(write)
+  chatWrites = done.catch(() => {})
+  return done
+}
+
+// The reminder point in force: this chat's own, else the remindAtTokens option. 0 = none.
+async function remindPoint($: Engine) {
+  const own = await chatPoint($).catch(() => undefined)
+  return { tokens: own ?? cfg.remindAt, own: own !== undefined }
+}
+
+// The entries of chats not used for CHAT_KEEP_MS go, whenever a chat sets its value.
+async function pruneChats($: Engine, session: string) {
+  const now = await $.clock.now()
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith(CHAT_KEY) || key === CHAT_KEY + session) continue
+    const entry = chatEntry(await $.store.get(key))
+    if (!entry || now - entry.at > CHAT_KEEP_MS) await $.store.delete(key)
+  }
+}
+
+// Sets this chat's own reminder point, removes it (undefined), or removes it only where
+// it says "no reminder" ('on'; `changed` is false where it does not). The next tool
+// result or prompt is checked against the new point. `unsaved`: why it could not be
+// stored, if so; it holds for this session's module all the same. Changes are taken one
+// after another, in the order they were asked for: `on` has to read the point before it
+// decides, and a size or an `off` asked for after it must come after it. `chat` is set
+// before the store is written (see chatPoint), and nothing is awaited between setting it
+// and queueing the write, so the store ends with the value that was asked for last.
+async function setChatPoint($: Engine, to: number | undefined | 'on'): Promise<{ changed: boolean; unsaved?: string }> {
+  const taken = chatChanges.then(async () => {
+    const session = await $.session.id()
+    if (to === 'on' && (await chatPoint($).catch(() => undefined)) !== 0) return undefined
+    const tokens = to === 'on' ? undefined : to
+    chat = { session, tokens }
+    chatSeq++
+    reminded = undefined
+    remindedAt = 0
+    const written = chatWrite(async () => {
+      if (tokens === undefined) await $.store.delete(CHAT_KEY + session)
+      else await $.store.set(CHAT_KEY + session, { tokens, at: await $.clock.now() })
+    })
+    return { session, written }
+  })
+  chatChanges = taken.catch(() => {})
+  const change = await taken
+  if (!change) return { changed: false }
+  try {
+    await change.written
+  } catch (err) {
+    return { changed: true, unsaved: String(err).slice(0, 200) }
+  }
+  await pruneChats($, change.session).catch(() => {})
+  return { changed: true }
+}
+
+// What /compact-reminder and the compaction_reminder tool answer, after doing what
+// `given` asks: the reminder point in force, where it comes from, how full the context is.
+async function pointAnswer($: Engine, given: string | undefined, by: 'command' | 'tool'): Promise<string> {
+  const asked = parsePoint(given)
+  if ('bad' in asked) {
+    await log($, `reminder point not changed (${by}): "${asked.bad}" is not a size`)
+    return `Not changed: "${asked.bad}" is not a context size. ${HOW[by]}`
+  }
+  if ('small' in asked) {
+    await log($, `reminder point not changed (${by}): ${asked.small} tokens is below ${MIN_POINT}`)
+    return `Not changed: ${count(asked.small)} tokens is too small for a reminder point (the smallest is ${count(MIN_POINT)} tokens). ${HOW[by]}`
+  }
+  // `on` undoes `off`: it removes a point of this chat that says "no reminder", so the
+  // option applies again. With any other point in force it changes nothing and shows it.
+  // Nothing is awaited before setChatPoint, so changes are taken in the order they came.
+  const set = 'show' in asked
+    ? undefined
+    : await setChatPoint($, 'on' in asked ? 'on' : 'clear' in asked ? undefined : asked.tokens)
+  const wish: { show: true } | { clear: true } | { tokens: number } =
+    !set?.changed ? { show: true } : 'tokens' in asked ? asked : { clear: true }
+  const unsaved = set?.unsaved
+  const option = cfg.remindAt ? `${count(cfg.remindAt)} tokens` : 'off'
+  let head: string
+  if ('show' in wish) {
+    const point = await remindPoint($)
+    head = point.own
+      ? point.tokens
+        ? `Compaction reminder in this chat: from ${count(point.tokens)} tokens on (set for this chat only; the remindAtTokens option is ${option}).`
+        : `No compaction reminder in this chat: it is switched off for this chat only (the remindAtTokens option is ${option}).`
+      : point.tokens
+        ? `Compaction reminder in this chat: from ${count(point.tokens)} tokens on (the remindAtTokens option; this chat has no value of its own).`
+        : 'No compaction reminder in this chat: the remindAtTokens option is off and this chat has no value of its own.'
+  } else if ('clear' in wish) {
+    head = `This chat's own reminder point is removed; the remindAtTokens option applies again (${cfg.remindAt ? `a reminder from ${option} on` : 'off, so no reminder'}).`
+    await log($, `reminder point of this chat removed (${by}); remindAtTokens ${cfg.remindAt} applies`)
+  } else {
+    head = wish.tokens
+      ? `Compaction reminder for this chat set to ${count(wish.tokens)} tokens (this chat only; the remindAtTokens option stays ${option} for other chats).`
+      : `Compaction reminder switched off for this chat only (the remindAtTokens option stays ${option} for other chats).`
+    await log($, `reminder point of this chat set to ${wish.tokens} tokens (${by}); remindAtTokens is ${cfg.remindAt}`)
+  }
+  const point = await remindPoint($)
+  const context = await contextNow($)
+  const changed = !('show' in wish)
+  const tail = [
+    unsaved !== undefined &&
+      `It could not be written to the plugin's store (${unsaved}), so it holds only until this session restarts or the plugin reloads.`,
+    context
+      ? `The context now holds ${kilo(context.tokens)} of ${kilo(context.window)} tokens.`
+      : point.tokens > 0 && 'The host reports no context size at the moment; the reminder needs it.',
+    context && point.tokens > 0 && point.tokens >= context.window &&
+      `That point is at or above the context window the host reports (${kilo(context.window)}), so the reminder may never come.`,
+    // Said to the person only: Claude's own change gets the reminder beside this very result.
+    by === 'command' && changed && context && point.tokens > 0 && context.tokens >= point.tokens && !pending && !running &&
+      'The context is already past it: the reminder comes beside the next tool result or prompt.',
+    by === 'command' && !changed && 'Change it with /compact-reminder <tokens | off | on | default>.',
+  ].filter(Boolean)
+  // The command's answer is on screen; a change Claude made is shown to the person too.
+  if (changed && by === 'tool') {
+    $.ui.toast(`Compaction reminder in this chat: ${'clear' in wish ? 'back to the default' : wish.tokens ? count(wish.tokens) : 'off'}`)
+  }
+  return [head, ...tail].join(' ')
+}
+
+// The answer to a compaction_reminder call of the main agent.
+const POINT_FAILED = 'self-compact failed internally; read the reminder point again before relying on it.'
+async function pointCall($: Engine, input: { at?: unknown }) {
+  try {
+    const at = typeof input.at === 'number' ? String(input.at) : str(input.at)
+    return { result: await pointAnswer($, at, 'tool') }
+  } catch {
+    return { result: POINT_FAILED }
+  }
 }
 
 // What the job carries after the summary: its carry, then its resume text.
@@ -720,6 +960,40 @@ export const register: Register = (on, options) => {
       description: 'Cancel the compaction requested with request_compaction (until it starts). Main agent only.',
       inputSchema: { type: 'object', properties: {} },
     })
+    // The reminder point per chat: a tool for Claude and a command for the person. A host
+    // that refuses one of them still gets the other, and the tools above.
+    try {
+      await $.tool.register({
+        name: POINT,
+        description:
+          "Show or set the context size from which this chat's compaction reminder comes (the " +
+          'note that asks you to call request_compaction). The value holds for this chat only ' +
+          'and comes back when the chat is resumed; the remindAtTokens option stays the default ' +
+          'for every other chat. Change it only when the user asks for it in this chat. `at`: a ' +
+          'size of 10k tokens or more like "150k" or "150000", "off" (no reminder in this chat; ' +
+          '"on" undoes it) or "default" (back to the option); leave it out to read the value in ' +
+          'force. Only the main agent can call it.',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            at: { type: 'string', description: 'A context size ("150k", "150000"), "off", "on" (undoes "off") or "default". Left out: show the value in force.' },
+          },
+        },
+      })
+    } catch (err) {
+      await log($, `the compaction_reminder tool is not available here: ${String(err).slice(0, 200)}`, true)
+    }
+    try {
+      await $.command.register({
+        name: COMMAND,
+        description: "Show or set this chat's compaction reminder point (self-compact)",
+        argumentHint: '[tokens | off | on | default]',
+        immediate: true,
+      })
+    } catch (err) {
+      await log($, `/compact-reminder is not available here: ${String(err).slice(0, 200)}`, true)
+    }
     return started
   })
 
@@ -830,18 +1104,34 @@ export const register: Register = (on, options) => {
     return { result: 'Compaction cancelled.' }
   }).catch(() => ({ result: 'self-compact failed internally; the request may still be scheduled.' }))
 
+  // This chat's reminder point, from the person: /compact-reminder [tokens | off | on | default].
+  // It runs at once, mid-turn too, and touches nothing of the turn. Claude's
+  // compaction_reminder tool is answered in the tool.call hook below.
+  on('command.run', { command: COMMAND }, async ($, e) => ({ text: await pointAnswer($, str(e.args), 'command') }))
+    .catch(() => ({ text: 'self-compact failed internally; run /compact-reminder again to see the value in force.' }))
+
   // While a request waits for the turn to end, the main agent's other tool calls
   // are refused (or, with blockToolsAfterRequest off, answered with a reminder),
   // so that the turn ends and the compaction runs before the context fills up.
+  // The plugin's compaction_reminder tool is answered here and not by a hook of its
+  // own, which this hook would never see: so it is refused like any other tool while
+  // a request waits, and its result gets the reminder note like any other.
   on('tool.call', async ($, e, next) => {
-    const input = e as unknown as { tool: string; agentId?: string }
-    if (typeof input.agentId === 'string') return next(e)
+    const input = e as unknown as { tool: string; agentId?: string; at?: unknown }
+    const own = input.tool === POINT_FULL
+    if (typeof input.agentId === 'string') {
+      if (!own) return next(e)
+      await log($, `refused: reminder point from sub-agent ${input.agentId.slice(0, 12)}`)
+      return { result: POINT_SUBAGENT }
+    }
+    // The call itself: the plugin's compaction_reminder is answered here, any other tool runs beneath.
+    const run = (): ReturnType<typeof next> => (own ? (pointCall($, input) as ReturnType<typeof next>) : next(e))
     // The main loop's work since the compaction decides whether a held resume prompt is still needed.
     if (resume) resume.calls++
     if (input.tool === FULL || input.tool === CANCEL_FULL) return next(e)
     if (!pending || running || allowed(input.tool)) {
       // With no request waiting: the remindAtTokens note, beside the first result of a turn.
-      const res = await next(e)
+      const res = await run()
       if (pending || running || res.deny !== undefined) return res
       const note = await reminder($, openTurn ?? IDLE).catch(() => undefined)
       return note ? { ...res, context: [...(res.context ?? []), note] } : res
@@ -874,11 +1164,11 @@ export const register: Register = (on, options) => {
       await log($, `refused ${input.tool}: the request waits for the turn to end (${job.refused})`)
       return { deny: refusal(input.tool, job.refused) }
     }
-    const res = await next(e)
+    const res = await run()
     if (res.deny !== undefined) return res
     if (job.refused === 1) await log($, `reminded after ${input.tool}: the request waits for the turn to end`)
     return { ...res, context: [...(res.context ?? []), REMINDER] }
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => ((e as unknown as { tool: string }).tool === POINT_FULL ? { result: POINT_FAILED } : next(e)))
 
   // Every compaction of the main conversation this hook sees: add the configured
   // instructions on the way down (unless the text already holds them: the

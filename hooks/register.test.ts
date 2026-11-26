@@ -12,13 +12,41 @@ const summary: SessionMessage = { role: 'user', text: 'SUMMARY', toolUses: [] }
 // the host reports, and a compaction that answers one summary message.
 const hello: SessionMessage = { role: 'user', text: 'hello', toolUses: [] }
 
-// A store the test itself can change between calls (mock.store keeps a copy).
-function liveStore(on: On, store: Record<string, unknown>) {
-  on('store.get', ($, e) => ({ value: store[e.key] }))
-  on('store.set', ($, e) => {
+// A store the test itself can change between calls (mock.store keeps a copy). `state`
+// makes it fail (`storeFails`), answer the next read late (`storeGate`), with the
+// value it held when the read began, or do the next write late (`writeGate`).
+function liveStore(
+  on: On,
+  store: Record<string, unknown>,
+  state: { storeFails?: boolean; storeGate?: Promise<void>; writeGate?: Promise<void> } = {},
+) {
+  const down = { deny: 'store unavailable' } as const
+  on('store.get', async ($, e) => {
+    if (state.storeFails) return down
+    const value = store[e.key]
+    const gate = state.storeGate
+    if (gate) {
+      state.storeGate = undefined
+      await gate
+    }
+    return { value }
+  })
+  on('store.set', async ($, e) => {
+    if (state.storeFails) return down
+    const gate = state.writeGate
+    if (gate) {
+      state.writeGate = undefined
+      await gate
+    }
     store[e.key] = e.value
     return { value: undefined }
   })
+  on('store.delete', ($, e) => {
+    if (state.storeFails) return down
+    delete store[e.key]
+    return { value: undefined }
+  })
+  on('store.keys', () => (state.storeFails ? down : { value: Object.keys(store) }))
 }
 
 function world(on: On, store: Record<string, unknown> = {}, live = false, env: Record<string, string> = {}) {
@@ -42,6 +70,13 @@ function world(on: On, store: Record<string, unknown> = {}, live = false, env: R
     compacts: 0,
     ran: [] as string[], // the other tools that really ran
     aborted: [] as string[], // the turns the plugin ended
+    toasts: [] as string[],
+    registered: [] as { name: string; argumentHint?: string; immediate?: boolean }[], // the slash commands registered
+    noCommands: false, // the host refuses a plugin's slash commands
+    storeFails: false, // a live store's calls fail
+    storeGate: undefined as Promise<void> | undefined, // a live store's next read waits for this
+    writeGate: undefined as Promise<void> | undefined, // a live store's next write waits for this
+    usageGate: undefined as Promise<void> | undefined, // the next read of the context size waits for this
     clock: mock.clock(on, { now: 1_000_000_000 }),
   }
   for (const tool of [WORK, NOTES]) {
@@ -50,13 +85,21 @@ function world(on: On, store: Record<string, unknown> = {}, live = false, env: R
       return { result: 'ran' } as never
     })
   }
-  if (live) liveStore(on, store)
+  if (live) liveStore(on, store, seen)
   else mock.store(on, store)
   on('ui.log', ($, e) => {
     seen.logs.push(e)
     return { value: undefined }
   })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', ($, e) => {
+    seen.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('command.register', ($, e) => {
+    if (seen.noCommands) return { deny: 'no plugin commands here' }
+    seen.registered.push(e)
+    return { value: { command: e.name } }
+  })
   on('turn.start', ($, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('session.append', ($, e, next) => {
@@ -77,13 +120,20 @@ function world(on: On, store: Record<string, unknown> = {}, live = false, env: R
     seen.args.push(e.args ?? '')
     return { text: '' }
   })
-  on('session.usage', () => ({
-    value: {
-      startedAt: 0,
-      context: seen.usage === undefined ? { window: 200_000 } : { tokens: seen.usage, window: 200_000 },
-      rateLimits: [],
-    },
-  }))
+  on('session.usage', async () => {
+    const gate = seen.usageGate
+    if (gate) {
+      seen.usageGate = undefined
+      await gate
+    }
+    return {
+      value: {
+        startedAt: 0,
+        context: seen.usage === undefined ? { window: 200_000 } : { tokens: seen.usage, window: 200_000 },
+        rateLimits: [],
+      },
+    }
+  })
   on('fs.read', ($, e) => {
     // A missing file rejects, as the real fs.read does (the log reader catches it).
     const text = seen.files[e.path]
@@ -1201,4 +1251,519 @@ test('the carry block says it wins over the summary', { options: { alwaysCarry: 
   world(on)
   const res = await $.session.compact({ trigger: 'manual', messages: [hello] })
   expect(res.messages?.at(-1)?.text).toContain('Where the summary above and this block disagree, this block is right')
+})
+
+// 0.7.0: the reminder point per chat. remindAtTokens is one value for every chat; a
+// chat with a different rhythm (a long review, a short errand) sets its own with
+// /compact-reminder, or asks Claude, and it is kept under the session id.
+const POINT = 'mcp__self-compact__compaction_reminder'
+const KEY = 'remind:S1' // the store key of the test session's own reminder point
+const DAY = 24 * 3600_000
+const perChat = { remindAtTokens: 200_000 }
+const slash = async ($: Parameters<TestBody>[0], args = '') =>
+  (await $.command.run({ command: 'compact-reminder', args } as never)).text ?? ''
+const work = async ($: Parameters<TestBody>[0]) => JSON.stringify(await $.tool.call({ tool: WORK } as never))
+
+test("chat reminder: /compact-reminder sets this chat's point, and the note comes from it on", { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  seen.usage = 120_000
+  const set = await slash($, '150k')
+  expect(set).toContain('Compaction reminder for this chat set to 150k tokens (this chat only; the remindAtTokens option stays 200k tokens for other chats).')
+  expect(set).toContain('The context now holds 120k of 200k tokens.')
+  expect(set).not.toContain('already past it')
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
+  expect(seen.commands).toEqual([]) // answered by the plugin: no command ran beneath it
+  expect(seen.toasts).toEqual([]) // the command's answer is on screen already
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  expect(await work($)).not.toContain('self-compact')
+  seen.usage = 160_000
+  expect(await work($)).toContain("your context holds 160k tokens, past this chat's reminder point of 150k")
+  expect(await work($)).not.toContain('self-compact')
+  seen.usage = 181_000
+  expect(await work($)).toContain("no compaction is requested (this chat's reminder point 150k)")
+  expect(modLog(seen)).toContain("S1 reminder point of this chat set to 150000 tokens (command); remindAtTokens is 200000")
+  expect(modLog(seen)).toContain("context 160000 tokens, this chat's reminder point 150000 (turn T1)")
+  // The prompt that starts the next turn carries it too.
+  await $.turn.complete(ended('T1'))
+  await seen.clock.settle()
+  await $.prompt.submit({ text: 'next' } as never)
+  expect(JSON.stringify(seen.prompts[0]?.context ?? [])).toContain("past this chat's reminder point of 150k")
+})
+
+test("chat reminder: a higher point or `off` silences the option's reminder in this chat; `default` brings it back", { options: { remindAtTokens: 100_000 } }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  seen.usage = 120_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  expect(await slash($, '180k')).toContain('set to 180k tokens')
+  expect(await work($)).not.toContain('self-compact')
+  const off = await slash($, 'off')
+  expect(off).toContain('Compaction reminder switched off for this chat only (the remindAtTokens option stays 100k tokens for other chats).')
+  expect(store[KEY]).toEqual({ tokens: 0, at: NOW })
+  seen.usage = 199_000
+  expect(await work($)).not.toContain('self-compact')
+  expect(await slash($)).toContain('No compaction reminder in this chat: it is switched off for this chat only (the remindAtTokens option is 100k tokens).')
+  const back = await slash($, 'default')
+  expect(back).toContain("This chat's own reminder point is removed; the remindAtTokens option applies again (a reminder from 100k tokens on).")
+  expect(back).toContain('The context is already past it: the reminder comes beside the next tool result or prompt.')
+  expect(KEY in store).toBe(false)
+  expect(await work($)).toContain('your context holds 199k tokens, past the reminder point of 100k')
+  expect(seen.logs.every(l => l.to === 'debug')).toBe(true) // routine: nothing in the transcript
+})
+
+test('chat reminder: with the option off, a chat can still have a reminder of its own', async ($, on) => {
+  const seen = world(on)
+  seen.usage = 130_000
+  expect(await slash($)).toContain('No compaction reminder in this chat: the remindAtTokens option is off and this chat has no value of its own.')
+  const set = await slash($, '120k')
+  expect(set).toContain('set to 120k tokens (this chat only; the remindAtTokens option stays off for other chats).')
+  expect(set).toContain('The context is already past it')
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  expect(await work($)).toContain("past this chat's reminder point of 120k")
+  expect(await slash($, 'reset')).toContain('the remindAtTokens option applies again (off, so no reminder).')
+  seen.usage = 190_000
+  expect(await work($)).not.toContain('self-compact')
+})
+
+test('chat reminder: the ways to write a size', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  world(on, store, true)
+  for (const text of ['150k', '150K', '150 k', '150', '150000', '150,000', '150.000', '150_000', '0.15m', '0,15m', '150k tokens']) {
+    delete store[KEY]
+    expect(await slash($, text)).toContain('set to 150k tokens')
+    expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
+  }
+  expect(await slash($, '150500')).toContain('set to 150,500 tokens')
+  expect(await slash($, '150.5k')).toContain('set to 150,500 tokens')
+  expect(await slash($, '1m')).toContain('set to 1000k tokens')
+  // The smallest point is 10k tokens; a bare number below 1,000 counts thousands.
+  expect(await slash($, '10')).toContain('set to 10k tokens')
+  expect(await slash($, '10000')).toContain('set to 10k tokens')
+  expect(await slash($, '999')).toContain('set to 999k tokens')
+  for (const text of ['off', 'none', '0', 'OFF']) {
+    delete store[KEY]
+    expect(await slash($, text)).toContain('switched off for this chat only')
+    expect(store[KEY]).toEqual({ tokens: 0, at: NOW })
+  }
+  for (const text of ['default', 'reset', 'clear', 'global']) {
+    store[KEY] = { tokens: 1, at: NOW }
+    expect(await slash($, text)).toContain("This chat's own reminder point is removed")
+    expect(KEY in store).toBe(false)
+  }
+})
+
+test('chat reminder: what is not a size changes nothing', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = { [KEY]: { tokens: 150_000, at: NOW } }
+  const seen = world(on, store, true)
+  for (const text of ['abc', '-5', '1e9', '150kk', '1.5', '150 000 0', '999999999999', 'off please']) {
+    const res = await slash($, text)
+    expect(res).toContain(`Not changed: "${text}" is not a context size.`)
+    expect(res).toContain('Use /compact-reminder 150k')
+  }
+  expect(store).toEqual({ [KEY]: { tokens: 150_000, at: NOW } })
+  expect(await slash($)).toContain('from 150k tokens on (set for this chat only; the remindAtTokens option is 200k tokens).')
+  expect(modLog(seen)).toContain('reminder point not changed (command): "abc" is not a size')
+})
+
+// "1500" for 150000 or "1.5k" for 150k would bring the reminder beside every tool result.
+test('chat reminder: a size below 10k tokens is taken for a typing error and changes nothing', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = { [KEY]: { tokens: 150_000, at: NOW } }
+  const seen = world(on, store, true)
+  const small = [['1000', '1k'], ['1500', '1,500'], ['1.000', '1k'], ['1.5k', '1,500'], ['5', '5k'], ['9999', '9,999'], ['0.005m', '5k']] as const
+  for (const [text, said] of small) {
+    const res = await slash($, text)
+    expect(res).toContain(`Not changed: ${said} tokens is too small for a reminder point (the smallest is 10k tokens).`)
+    expect(res).toContain('Use /compact-reminder 150k')
+  }
+  expect(store).toEqual({ [KEY]: { tokens: 150_000, at: NOW } })
+  expect(await slash($)).toContain('from 150k tokens on (set for this chat only')
+  expect(modLog(seen)).toContain('reminder point not changed (command): 1500 tokens is below 10000')
+  // The tool answers the same, and nothing is shown to the person.
+  const res = String((await $.tool.call({ tool: POINT, at: '1500' } as never) as { result?: unknown }).result)
+  expect(res).toContain('Not changed: 1,500 tokens is too small for a reminder point')
+  expect(res).toContain('Give `at` as a context size')
+  expect(seen.toasts).toEqual([])
+  expect(store).toEqual({ [KEY]: { tokens: 150_000, at: NOW } })
+})
+
+test('chat reminder: `on` undoes `off` and leaves every other point as it is', { options: { remindAtTokens: 100_000 } }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  seen.usage = 120_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  // Nothing to undo: the option's point is in force and stays.
+  expect(await slash($, 'on')).toContain('from 100k tokens on (the remindAtTokens option; this chat has no value of its own).')
+  expect(store).toEqual({})
+  expect(await slash($, 'off')).toContain('switched off for this chat only')
+  expect(await work($)).not.toContain('self-compact')
+  const back = await slash($, 'on')
+  expect(back).toContain("This chat's own reminder point is removed; the remindAtTokens option applies again (a reminder from 100k tokens on).")
+  expect(KEY in store).toBe(false)
+  expect(await work($)).toContain('your context holds 120k tokens, past the reminder point of 100k')
+  // A point of the chat's own is a reminder that is on: `on` shows it and keeps it.
+  expect(await slash($, '150k')).toContain('set to 150k tokens')
+  expect(await slash($, 'ON')).toContain('from 150k tokens on (set for this chat only; the remindAtTokens option is 100k tokens).')
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
+})
+
+test('chat reminder: with no argument the command shows the point in force and where it comes from', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  const none = await slash($)
+  expect(none).toContain('Compaction reminder in this chat: from 200k tokens on (the remindAtTokens option; this chat has no value of its own).')
+  expect(none).toContain('The host reports no context size at the moment; the reminder needs it.')
+  expect(none).toContain('Change it with /compact-reminder <tokens | off | on | default>.')
+  seen.usage = 120_000
+  const sized = await slash($, 'show')
+  expect(sized).toContain('The context now holds 120k of 200k tokens.')
+  // The option's own point is the window here: the reminder would never come.
+  expect(sized).toContain('at or above the context window the host reports (200k)')
+  expect(await slash($, '250k')).toContain('That point is at or above the context window the host reports (200k), so the reminder may never come.')
+  const own = await slash($, '90k')
+  expect(own).not.toContain('context window the host reports')
+  expect(own).not.toContain('Change it with')
+  expect(await slash($)).toContain('Compaction reminder in this chat: from 90k tokens on (set for this chat only; the remindAtTokens option is 200k tokens).')
+  expect(store).toEqual({ [KEY]: { tokens: 90_000, at: NOW } }) // showing writes nothing
+})
+
+test('chat reminder: a point set earlier comes back with the chat, and a chat in use keeps it', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = { [KEY]: { tokens: 150_000, at: NOW - 2 * DAY } }
+  const seen = world(on, store, true)
+  seen.usage = 160_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  expect(await work($)).toContain("past this chat's reminder point of 150k")
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW }) // used today: the entry is not let go as stale
+})
+
+test('chat reminder: an entry used within the last day is not written again', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = { [KEY]: { tokens: 0, at: NOW - DAY + 1000 } }
+  const seen = world(on, store, true)
+  seen.usage = 230_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  expect(await work($)).not.toContain('self-compact') // off in this chat, though the context is past the option's 200k
+  expect(store[KEY]).toEqual({ tokens: 0, at: NOW - DAY + 1000 })
+})
+
+test("chat reminder: another chat's point is neither used nor touched; entries unused for 180 days go when one is set", { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {
+    'remind:S2': { tokens: 90_000, at: NOW - 10 * DAY },
+    'remind:OLD': { tokens: 90_000, at: NOW - 181 * DAY },
+    'remind:BROKEN': 'not an entry',
+    lastAt: { S9: [NOW - MIN] },
+  }
+  const seen = world(on, store, true)
+  seen.usage = 120_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  expect(await work($)).not.toContain('self-compact') // S2's 90k is not this chat's
+  expect(Object.keys(store).length).toBe(4) // reading prunes nothing
+  expect(await slash($, '110k')).toContain('set to 110k tokens')
+  expect(Object.keys(store).sort()).toEqual(['lastAt', KEY, 'remind:S2'].sort())
+  expect(store['remind:S2']).toEqual({ tokens: 90_000, at: NOW - 10 * DAY })
+  expect(store.lastAt).toEqual({ S9: [NOW - MIN] })
+  expect(await work($)).toContain("past this chat's reminder point of 110k")
+})
+
+test('chat reminder: a lowered point is checked at the next tool result, though this turn had its note', { options: { remindAtTokens: 100_000 } }, async ($, on) => {
+  const seen = world(on)
+  seen.usage = 120_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  expect(await work($)).toContain('past the reminder point of 100k')
+  expect(await work($)).not.toContain('self-compact')
+  expect(await slash($, '110k')).toContain('The context is already past it')
+  expect(await work($)).toContain("your context holds 120k tokens, past this chat's reminder point of 110k")
+  expect(await work($)).not.toContain('self-compact')
+})
+
+test('chat reminder: Claude reads and sets it with the tool, and the person sees a change', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  seen.usage = 100_000
+  const call = async (input: Record<string, unknown>) =>
+    String((await $.tool.call({ tool: POINT, ...input } as never) as { result?: unknown }).result)
+  expect(await call({})).toContain('from 200k tokens on (the remindAtTokens option; this chat has no value of its own).')
+  expect(seen.toasts).toEqual([])
+  const set = await call({ at: '150k' })
+  expect(set).toContain('Compaction reminder for this chat set to 150k tokens (this chat only')
+  expect(set).not.toContain('/compact-reminder')
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
+  expect(await call({ at: 120000 })).toContain('set to 120k tokens')
+  expect(await call({ at: 'off' })).toContain('switched off for this chat only')
+  expect(await call({ at: 'default' })).toContain("This chat's own reminder point is removed")
+  expect(KEY in store).toBe(false)
+  expect(seen.toasts).toEqual([
+    'Compaction reminder in this chat: 150k',
+    'Compaction reminder in this chat: 120k',
+    'Compaction reminder in this chat: off',
+    'Compaction reminder in this chat: back to the default',
+  ])
+  const bad = await call({ at: 'soon' })
+  expect(bad).toContain('Not changed: "soon" is not a context size.')
+  expect(bad).toContain('Give `at` as a context size')
+  expect(seen.toasts.length).toBe(4)
+  expect(modLog(seen)).toContain('reminder point of this chat set to 150000 tokens (tool)')
+})
+
+test('chat reminder: a sub-agent cannot use the tool', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  const res = JSON.stringify(await $.tool.call({ tool: POINT, at: '50k', agentId: 'agent-1' } as never))
+  expect(res).toContain('only the main agent can use this tool')
+  expect(res).toContain('nothing was changed')
+  expect(store).toEqual({})
+  expect(seen.toasts).toEqual([])
+  expect(modLog(seen)).toContain('refused: reminder point from sub-agent agent-1')
+  expect(await slash($)).toContain('this chat has no value of its own')
+})
+
+test('chat reminder: while a request waits the tool is refused like any other; the command still works', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  seen.usage = 180_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  await $.tool.call({ tool: TOOL, carry: 'c' } as never)
+  const refused = JSON.stringify(await $.tool.call({ tool: POINT, at: '150k' } as never))
+  expect(refused).toContain('you scheduled a compaction')
+  expect(JSON.stringify(await $.tool.call({ tool: POINT } as never))).toContain('you scheduled a compaction')
+  expect(seen.logs.filter(l => l.text.includes(`refused ${POINT}`)).length).toBe(2) // counted like any other tool's
+  expect(store).toEqual({})
+  expect(seen.toasts).toEqual([])
+  const set = await slash($, '150k')
+  expect(set).toContain('set to 150k tokens')
+  expect(set).not.toContain('already past it') // a compaction is on its way: no reminder is coming
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
+  await $.turn.complete(ended('T1'))
+  await seen.clock.settle()
+  expect(seen.compacts).toBe(1)
+})
+
+test("chat reminder: a point lowered by the tool brings the note beside that tool's own result", { options: perChat }, async ($, on) => {
+  const seen = world(on)
+  seen.usage = 160_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  const res = JSON.stringify(await $.tool.call({ tool: POINT, at: '150k' } as never))
+  expect(res).toContain('set to 150k tokens')
+  expect(res).not.toContain('the reminder comes beside the next tool result') // it comes with this one
+  expect(res).toContain("your context holds 160k tokens, past this chat's reminder point of 150k")
+  expect(await work($)).not.toContain('self-compact')
+  // Reading the point is a tool call like any other: no second note in this turn.
+  expect(JSON.stringify(await $.tool.call({ tool: POINT } as never))).not.toContain('your context')
+})
+
+test('chat reminder: a store that cannot be written is said, and the point holds for the session', { options: { remindAtTokens: 100_000 } }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  seen.storeFails = true
+  seen.usage = 160_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  // A store that cannot be read is no "off": the option applies.
+  expect(await work($)).toContain('your context holds 160k tokens, past the reminder point of 100k')
+  const set = await slash($, '150k')
+  expect(set).toContain('set to 150k tokens')
+  expect(set).toContain("It could not be written to the plugin's store (")
+  expect(set).toContain('store unavailable')
+  expect(set).toContain('so it holds only until this session restarts or the plugin reloads.')
+  expect(store).toEqual({})
+  expect(await work($)).toContain("your context holds 160k tokens, past this chat's reminder point of 150k")
+  expect(await slash($)).toContain('from 150k tokens on (set for this chat only')
+})
+
+// Two changes can overlap (the person types the command while Claude's tool call is
+// still being written, or twice in a row): the store must end with the later one.
+test('chat reminder: of two changes that overlap, the store keeps the later one', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  world(on, store, true)
+  const set = slash($, '150k')
+  const back = slash($, 'default')
+  expect(await set).toContain('set to 150k tokens')
+  expect(await back).toContain("This chat's own reminder point is removed")
+  expect(KEY in store).toBe(false)
+  expect(await slash($)).toContain('this chat has no value of its own')
+  const gone = slash($, 'default')
+  const again = slash($, '120k')
+  await gone
+  await again
+  expect(store[KEY]).toEqual({ tokens: 120_000, at: NOW })
+  expect(await slash($)).toContain('from 120k tokens on (set for this chat only')
+  const first = slash($, '130k')
+  const second = slash($, '140k')
+  await first
+  await second
+  expect(store[KEY]).toEqual({ tokens: 140_000, at: NOW })
+})
+
+// A chat in use gets its entry written again once a day. A point set while that write
+// is under way is written after it, and is what the waiting reader gets.
+test("chat reminder: a point set while the day's rewrite of the entry is under way stands", { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = { [KEY]: { tokens: 150_000, at: NOW - 2 * DAY } }
+  const seen = world(on, store, true)
+  let open = () => {}
+  seen.writeGate = new Promise<void>(resolve => (open = resolve))
+  const shown = slash($) // reads 150k and writes the entry again: that write waits
+  await seen.clock.settle()
+  expect(seen.writeGate).toBe(undefined)
+  const set = slash($, '120k')
+  await seen.clock.settle()
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW - 2 * DAY }) // neither write is done
+  open()
+  expect(await shown).toContain('from 120k tokens on (set for this chat only')
+  expect(await set).toContain('set to 120k tokens')
+  expect(store[KEY]).toEqual({ tokens: 120_000, at: NOW })
+})
+
+// A check reads the point, then asks the host for the context size. `off` in between
+// must win: the note would name a point that is no longer in force.
+test('chat reminder: a point switched off while a check waits for the context size brings no note', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = { [KEY]: { tokens: 150_000, at: NOW } }
+  const seen = world(on, store, true)
+  seen.usage = 160_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  let open = () => {}
+  seen.usageGate = new Promise<void>(resolve => (open = resolve))
+  const first = $.tool.call({ tool: WORK } as never) // its check has read 150k and waits for the size
+  await seen.clock.settle()
+  expect(seen.usageGate).toBe(undefined)
+  expect(await slash($, 'off')).toContain('switched off for this chat only')
+  open()
+  expect(JSON.stringify(await first)).not.toContain('self-compact')
+  expect(await work($)).not.toContain('self-compact')
+  expect(store[KEY]).toEqual({ tokens: 0, at: NOW })
+  // And a point lowered in that wait is the one the note names.
+  expect(await slash($, '170k')).toContain('set to 170k tokens')
+  seen.usage = 175_000
+  seen.usageGate = new Promise<void>(resolve => (open = resolve))
+  const next = $.tool.call({ tool: WORK } as never)
+  await seen.clock.settle()
+  expect(seen.usageGate).toBe(undefined)
+  expect(await slash($, '155k')).toContain('set to 155k tokens')
+  open()
+  expect(JSON.stringify(await next)).toContain("your context holds 175k tokens, past this chat's reminder point of 155k")
+})
+
+// The first check of a session reads the store. A point set while that read is under
+// way must stand: the read began before it and holds the older state.
+test('chat reminder: a point set while the store is being read is not overwritten by that read', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  seen.usage = 160_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  let open = () => {}
+  seen.storeGate = new Promise<void>(resolve => (open = resolve))
+  const first = $.tool.call({ tool: WORK } as never) // its reminder check reads the store and waits
+  await seen.clock.settle()
+  expect(seen.storeGate).toBe(undefined)
+  expect(await slash($, '150k')).toContain('set to 150k tokens')
+  open()
+  expect(JSON.stringify(await first)).toContain("past this chat's reminder point of 150k")
+  expect(await slash($)).toContain('from 150k tokens on (set for this chat only')
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
+})
+
+// The note is logged before it is given, and the log is a file write. `off` in that wait
+// must win as well.
+test('chat reminder: a point switched off while the note is being logged brings no note', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = { [KEY]: { tokens: 150_000, at: NOW } }
+  const seen = world(on, store, true)
+  seen.usage = 160_000
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  await seen.clock.settle()
+  let open = () => {}
+  seen.gate = new Promise<void>(resolve => (open = resolve))
+  const first = $.tool.call({ tool: WORK } as never) // its note is decided; the log line waits for the disk
+  await seen.clock.settle()
+  expect(seen.gate).toBe(undefined)
+  expect(seen.gated).toContain("reminded: context 160000 tokens, this chat's reminder point 150000 (turn T1)")
+  const off = slash($, 'off')
+  await seen.clock.settle()
+  open()
+  expect(await off).toContain('switched off for this chat only')
+  expect(JSON.stringify(await first)).not.toContain('self-compact')
+  expect(await work($)).not.toContain('self-compact')
+  expect(modLog(seen)).toContain("that note is not given: this chat's reminder point changed meanwhile (turn T1)")
+})
+
+// `on` reads the point before it decides; a size or `off` does not. A change asked for
+// right after `on` must still come after it: changes are taken in the order they came.
+test('chat reminder: a change asked for right after `on` stands', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = { [KEY]: { tokens: 0, at: NOW } }
+  world(on, store, true)
+  expect(await slash($)).toContain('it is switched off for this chat only')
+  const undo = slash($, 'on')
+  const set = slash($, '150k')
+  expect(await undo).toContain("This chat's own reminder point is removed")
+  expect(await set).toContain('set to 150k tokens')
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
+  expect(await slash($)).toContain('from 150k tokens on (set for this chat only')
+  // An `on` with nothing to undo does not undo the `off` that follows it.
+  const none = slash($, 'on')
+  const off = slash($, 'off')
+  await none
+  expect(await off).toContain('switched off for this chat only')
+  expect(store[KEY]).toEqual({ tokens: 0, at: NOW })
+  expect(await slash($)).toContain('it is switched off for this chat only')
+  // And one that undoes an `off` leaves a `default` or a size after it as the last word.
+  const back = slash($, 'on')
+  const size = slash($, '120k')
+  const gone = slash($, 'default')
+  await back
+  await size
+  await gone
+  expect(KEY in store).toBe(false)
+  expect(await slash($)).toContain('this chat has no value of its own')
+})
+
+test('chat reminder: the tool and the command are registered at session start', async ($, on) => {
+  const seen = world(on)
+  const tools: { name?: string; description?: string; isDeferred?: boolean }[] = []
+  on('tool.register', ($, e) => {
+    tools.push(e as never)
+    return { value: undefined } as never
+  })
+  on('session.start', () => ({ cwd: '/proj' }))
+  await $.session.start({ cwd: '/proj', surface: null, isInteractive: false } as never)
+  expect(tools.map(t => t.name)).toEqual(['request_compaction', 'cancel_compaction', 'compaction_reminder'])
+  expect(tools[2]?.description).toContain('Change it only when the user asks for it in this chat')
+  expect(tools[2]?.description).toContain('"on" undoes it') // every way to set it is named
+  expect(tools[2]?.isDeferred).toBe(undefined) // found by tool search, like cancel_compaction
+  expect(seen.registered.length).toBe(1)
+  expect(seen.registered[0]?.name).toBe('compact-reminder')
+  expect(seen.registered[0]?.argumentHint).toBe('[tokens | off | on | default]')
+  expect(seen.registered[0]?.immediate).toBe(true) // it answers mid-turn too
+  expect(seen.logs.every(l => l.to === 'debug')).toBe(true)
+})
+
+test('chat reminder: a host without plugin commands still gets every tool', async ($, on) => {
+  const seen = world(on)
+  seen.noCommands = true
+  const tools: string[] = []
+  on('tool.register', ($, e) => {
+    tools.push(String((e as { name?: string }).name))
+    return { value: undefined } as never
+  })
+  on('session.start', () => ({ cwd: '/proj' }))
+  await $.session.start({ cwd: '/proj', surface: null, isInteractive: false } as never)
+  expect(tools).toEqual(['request_compaction', 'cancel_compaction', 'compaction_reminder'])
+  expect(seen.logs.some(l => l.text.includes('/compact-reminder is not available here: ') && l.text.includes('no plugin commands here'))).toBe(true)
+  expect(seen.logs.some(l => l.text.includes('the compaction_reminder tool is not available here'))).toBe(false)
+  expect(JSON.stringify(await $.tool.call({ tool: POINT, at: '150k' } as never))).toContain('set to 150k tokens')
+})
+
+test('chat reminder: a host that refuses the tool still gets the command', { options: perChat }, async ($, on) => {
+  const store: Record<string, unknown> = {}
+  const seen = world(on, store, true)
+  const tools: string[] = []
+  on('tool.register', ($, e) => {
+    const name = String((e as { name?: string }).name)
+    if (name === 'compaction_reminder') return { deny: 'no room for another tool' } as never
+    tools.push(name)
+    return { value: undefined } as never
+  })
+  on('session.start', () => ({ cwd: '/proj' }))
+  await $.session.start({ cwd: '/proj', surface: null, isInteractive: false } as never)
+  expect(tools).toEqual(['request_compaction', 'cancel_compaction'])
+  expect(seen.registered.map(c => c.name)).toEqual(['compact-reminder'])
+  expect(seen.logs.some(l => l.text.includes('the compaction_reminder tool is not available here: ') && l.text.includes('no room for another tool'))).toBe(true)
+  expect(seen.logs.some(l => l.text.includes('/compact-reminder is not available here'))).toBe(false)
+  expect(await slash($, '150k')).toContain('set to 150k tokens')
+  expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
 })
