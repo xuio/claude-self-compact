@@ -1,6 +1,6 @@
 {
   "name": "self-compact",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Lets Claude compact its own context (a real /compact: the chat history stays visible), carry text verbatim across it and resume itself",
   "author": {
     "name": "Moritz Hoffmann",
@@ -36,6 +36,12 @@
       "title": "Tools still allowed after a request",
       "description": "Tool names, separated by commas, that the main agent may still call while a compaction waits (a trailing * matches a prefix), e.g. 'SendMessage, mcp__notes__*'.",
       "default": ""
+    },
+    "askForReply": {
+      "type": "boolean",
+      "title": "Ask for the reply before compacting",
+      "description": "When a turn that a person's message started ends with a compaction request, no resume and no reply of 200 characters or more in the chat, do not compact yet: send one prompt that asks for the reply, and compact when that turn ends. Asked once per request; if the prompt starts no turn within 60 seconds, the compaction runs anyway. Off: such a turn compacts at once, as before 0.7.1.",
+      "default": true
     },
     "burstLimit": {
       "type": "number",

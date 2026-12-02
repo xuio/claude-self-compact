@@ -59,6 +59,9 @@ function world(on: On, store: Record<string, unknown> = {}, live = false, env: R
     appended: [] as string[],
     files: {} as Record<string, string>,
     hold: false, // the plugin's own prompts wait (the session never goes idle)
+    held: [] as string[], // the plugin's prompts that wait so
+    dropPlugin: undefined as string | undefined, // the host drops the plugin's own prompts, with this reason
+    messages: [summary] as SessionMessage[] | undefined, // the chat the host reports; undefined: it cannot be read
     gate: undefined as Promise<void> | undefined, // the next file write waits for this (a slow disk)
     gated: undefined as string | undefined, // what that write was writing
     skip: undefined as string | undefined, // another plugin's hook skips every compaction
@@ -107,7 +110,11 @@ function world(on: On, store: Record<string, unknown> = {}, live = false, env: R
     return next(e)
   })
   on('prompt.submit', async ($, e) => {
-    if (seen.hold && e.origin?.kind === 'plugin') await seen.clock.sleep(1e9)
+    if (e.origin?.kind === 'plugin' && seen.dropPlugin !== undefined) return { drop: seen.dropPlugin }
+    if (seen.hold && e.origin?.kind === 'plugin') {
+      seen.held.push(e.text)
+      await seen.clock.sleep(1e9)
+    }
     seen.prompts.push({ text: e.text, context: e.context })
     return { text: e.text, context: e.context }
   })
@@ -153,7 +160,7 @@ function world(on: On, store: Record<string, unknown> = {}, live = false, env: R
     return { value: undefined }
   })
   on('session.id', () => ({ value: 'S1' }))
-  on('session.messages', () => ({ value: [summary] }))
+  on('session.messages', () => (seen.messages ? { value: seen.messages } : { deny: 'no transcript here' }))
   mock.env(on, { HOME: '/nonexistent-home', ...env })
   on('session.compact', ($, e) => {
     if (seen.refuses) throw new Error('no compaction between turns here')
@@ -1766,4 +1773,324 @@ test('chat reminder: a host that refuses the tool still gets the command', { opt
   expect(seen.logs.some(l => l.text.includes('/compact-reminder is not available here'))).toBe(false)
   expect(await slash($, '150k')).toContain('set to 150k tokens')
   expect(store[KEY]).toEqual({ tokens: 150_000, at: NOW })
+})
+
+// 0.7.1: the reply comes before the compaction. Seen in use: a turn that the person's
+// question started wrote its answer to a file, requested the compaction without a resume
+// and ended with one short line, so the chat showed no answer. Such a turn is asked for
+// the reply once, and the compaction waits for the end of the turn that prompt starts.
+type Sim = Parameters<TestBody>[0]
+type Seen = ReturnType<typeof world>
+const ASK_WAIT_MS = 60_000 // a reply prompt that starts no turn within this lets the compaction run
+const QUESTION = 'What does the page say about the second dose?'
+const SHORT = 'Context saved; ready for your next message.' // how such a turn ended
+const LONG = 'The page gives two doses. '.repeat(12) // a reply: 312 characters
+const byPerson = { kind: 'sdk' } // how a message typed into the desktop app or an SDK host arrives
+const endedWith = (turnId: string, answer: string) => ({ ...ended(turnId), answer })
+const said = (role: 'user' | 'assistant', text: string): SessionMessage => ({ role, text, toolUses: [] })
+const toolResult = { ...said('user', ''), toolResults: [{ tool_use_id: 'u1', text: 'ok', isError: false, result: 'ok' }] } as SessionMessage
+const asks = (seen: Seen) =>
+  seen.prompts.filter(p => p.text.startsWith('self-compact: your last turn ended with a compaction request'))
+const stopped = (turnId: string) => ({ turnId, reason: 'aborted', isAborted: true, answer: '', durationMs: 1 }) as never
+
+// One main-loop turn: `text` starts it (`origin`: who sent it; null: not said), it
+// requests a compaction and ends with `answer` as its final text. Answers the tool's result.
+async function turnOf(
+  $: Sim,
+  seen: Seen,
+  turnId: string,
+  text: string,
+  { answer = SHORT, origin = byPerson as unknown, more = {} as Record<string, unknown>, request = {} as Record<string, unknown> } = {},
+) {
+  await $.prompt.submit({ text, ...(origin === null ? {} : { origin }), ...more } as never)
+  await $.turn.start({ turnId, text })
+  const result = JSON.stringify(await $.tool.call({ tool: TOOL, carry: 'c', ...request } as never))
+  await $.turn.complete(endedWith(turnId, answer))
+  await seen.clock.settle()
+  return result
+}
+
+// The turn the reply prompt starts.
+async function replyTurn($: Sim, seen: Seen, turnId: string, answer = 'Already answered.') {
+  await $.turn.start({ turnId, text: 'the reply prompt' })
+  await $.turn.complete(endedWith(turnId, answer))
+  await seen.clock.settle()
+}
+
+test('reply first: a turn that ends without the reply is asked for it once, and the compaction waits for that turn', async ($, on) => {
+  const seen = world(on)
+  const result = await turnOf($, seen, 'T1', QUESTION)
+  expect(result).toContain('A message from the user started this turn and you gave no resume')
+  expect(seen.compacts).toBe(0)
+  expect(asks(seen).length).toBe(1)
+  const prompt = asks(seen)[0]?.text ?? ''
+  expect(prompt).toContain('the chat shows no reply to the message that started it')
+  expect(prompt).toContain(`«${QUESTION}»`)
+  expect(prompt).toContain('what you wrote to a file or into the carry is not shown to the user')
+  expect(prompt).toContain('Your other tool calls stay refused, so write it from what you already know.')
+  expect(prompt).toContain('If the chat does show your reply, write only: Already answered.')
+  expect(modLog(seen)).toContain('turn T1 ends with a request, no resume and at most 43 characters of text')
+  expect(modLog(seen)).toContain('reply asked for before compacting (the request of turn T1 stays pending)')
+  // Its turn: tools stay refused, and its end runs the compaction, whatever it wrote.
+  await $.turn.start({ turnId: 'T2', text: 'the reply prompt' })
+  expect(JSON.stringify(await $.tool.call({ tool: WORK } as never))).toContain('write it first, in full, as plain text')
+  await $.turn.complete(endedWith('T2', 'Ok.'))
+  await seen.clock.settle()
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen).length).toBe(1)
+  expect(seen.ran).toEqual([])
+  await seen.clock.advance(ASK_WAIT_MS)
+  expect(seen.compacts).toBe(1)
+  expect(modLog(seen)).not.toContain('compacting without the reply')
+})
+
+test('reply first: a final text of 200 characters is a reply, one of 199 is not', async ($, on) => {
+  const seen = world(on)
+  const result = await turnOf($, seen, 'T1', QUESTION, { answer: 'a'.repeat(200) })
+  expect(result).toContain('write it now, in full, as plain text with no tool call')
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen)).toEqual([])
+  expect(modLog(seen)).toContain('turn T1 wrote 200 characters of text for the person who started it')
+  await turnOf($, seen, 'T2', QUESTION, { answer: ` ${'a'.repeat(199)}\n` })
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen).length).toBe(1)
+})
+
+test('reply first: a long prompt is quoted by its first 500 characters', async ($, on) => {
+  const seen = world(on)
+  await turnOf($, seen, 'T1', `  ${'q'.repeat(600)}`)
+  expect(asks(seen)[0]?.text).toContain(`«${'q'.repeat(500)} […]»`)
+})
+
+test('reply first: a reply written before the request is found in the chat', async ($, on) => {
+  const seen = world(on)
+  // The long answer of an earlier turn is not this turn's reply.
+  seen.messages = [said('user', 'An earlier question'), said('assistant', LONG), said('user', QUESTION), said('assistant', SHORT)]
+  await turnOf($, seen, 'T1', QUESTION)
+  expect(seen.compacts).toBe(0)
+  expect(asks(seen).length).toBe(1)
+  await replyTurn($, seen, 'T2', LONG)
+  expect(seen.compacts).toBe(1)
+  // This turn wrote the reply, then called tools, then ended with one short line.
+  seen.messages = [said('user', `${QUESTION} And the third?`), said('assistant', LONG), toolResult, said('assistant', SHORT)]
+  await turnOf($, seen, 'T3', `${QUESTION} And the third?`)
+  expect(seen.compacts).toBe(2)
+  // Where the chat does not hold the prompt as it was submitted, the turn begins at the
+  // last message that is not a tool result.
+  seen.messages = [said('user', 'the same question, as the host stored it'), said('assistant', LONG), toolResult, said('assistant', SHORT)]
+  await turnOf($, seen, 'T4', 'A third question')
+  expect(seen.compacts).toBe(3)
+  expect(asks(seen).length).toBe(1)
+})
+
+test('reply first: where the chat cannot be read, the final text decides', async ($, on) => {
+  const seen = world(on)
+  seen.messages = undefined
+  await turnOf($, seen, 'T1', QUESTION, { answer: LONG })
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen)).toEqual([])
+  await turnOf($, seen, 'T2', QUESTION)
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen).length).toBe(1)
+})
+
+test('reply first: with resume the reply may follow the compaction, so the turn is not asked', async ($, on) => {
+  const seen = world(on)
+  await $.prompt.submit({ text: QUESTION, origin: byPerson } as never)
+  await $.turn.start({ turnId: 'T1', text: QUESTION })
+  const bare = JSON.stringify(await $.tool.call({ tool: TOOL, carry: 'c' } as never))
+  const withResume = JSON.stringify(await $.tool.call({ tool: TOOL, carry: 'c', resume: 'Answer the question about the second dose' } as never))
+  expect(bare).toContain('you gave no resume')
+  expect(withResume).toContain('request replaced')
+  expect(withResume).not.toContain('you gave no resume')
+  expect(withResume).toContain('End your turn now with one short line; do not start new work in this turn.')
+  expect(JSON.stringify(await $.tool.call({ tool: WORK } as never))).toContain('End your turn now with one short line; your carry and resume')
+  await $.turn.complete(endedWith('T1', SHORT))
+  await seen.clock.settle()
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen)).toEqual([])
+  await seen.clock.advance(SETTLE_MS)
+  expect(firstLines(seen)).toEqual([QUESTION, 'Answer the question about the second dose'])
+})
+
+test("reply first: only a turn that a person's message started is asked", async ($, on) => {
+  const seen = world(on)
+  // However the person's message arrives; a plugin's prompt counts when it was
+  // submitted as the person's own words.
+  const people: unknown[] = [
+    { kind: 'composer' },
+    { kind: 'bridge' },
+    { kind: 'sdk' },
+    { kind: 'channel', server: 'chat' },
+    { kind: 'slack-ping' },
+    { kind: 'auto-continuation' },
+    { kind: 'unclassified' },
+    { kind: 'plugin', name: 'other', asUser: true },
+  ]
+  let n = 0
+  for (const origin of people) {
+    const result = await turnOf($, seen, `P${n}`, QUESTION, { origin })
+    expect(result).toContain('A message from the user started this turn and you gave no resume')
+    expect(asks(seen).length).toBe(n + 1)
+    expect(seen.compacts).toBe(n)
+    await replyTurn($, seen, `R${n}`)
+    expect(seen.compacts).toBe(++n)
+  }
+  const others: [string, unknown, Record<string, unknown>][] = [
+    ['a task notification', { kind: 'task-notification' }, {}],
+    ['a scheduled prompt', { kind: 'scheduled-trigger' }, {}],
+    ["another session's message", { kind: 'peer' }, {}],
+    ["another plugin's prompt", { kind: 'plugin', name: 'other' }, {}],
+    ['a prompt that does not say where it comes from', null, {}],
+    ['/status', byPerson, { command: { name: 'status', args: '' } }],
+    ["a notice of the engine's own", { kind: 'unclassified' }, { isMeta: true }],
+  ]
+  for (const [text, origin, more] of others) {
+    const result = await turnOf($, seen, `T${n}`, text, { origin, more })
+    expect(result).toContain('End your turn now with one short line; do not start new work in this turn.')
+    expect(seen.compacts).toBe(++n)
+  }
+  expect(asks(seen).length).toBe(people.length)
+  // The log says which prompt started a turn that was not asked.
+  const log = modLog(seen)
+  expect(log).toContain("no reply check for turn T8: no person's message started it (the last prompt to start a turn: task-notification)")
+  expect(log).toContain('(the last prompt to start a turn: no origin)')
+  expect(log).toContain('(the last prompt to start a turn: sdk, a slash command)')
+  expect(log).toContain('(the last prompt to start a turn: unclassified, a notice)')
+})
+
+test('reply first: a message that arrives mid-turn starts no turn, the turn still owes its first message', async ($, on) => {
+  const seen = world(on)
+  await $.prompt.submit({ text: QUESTION, origin: byPerson } as never)
+  await $.turn.start({ turnId: 'T1', text: QUESTION })
+  await $.prompt.submit({ text: 'and be quick', origin: byPerson } as never)
+  await $.tool.call({ tool: TOOL, carry: 'c' } as never)
+  await $.turn.complete(endedWith('T1', SHORT))
+  await seen.clock.settle()
+  expect(seen.compacts).toBe(0)
+  expect(asks(seen)[0]?.text).toContain(`«${QUESTION}»`)
+})
+
+// (The text 'false' is not a case: the engine refuses it for a boolean option of plugin.json.)
+test('askForReply false: the turn is not asked, the wording still puts the reply first', { options: { askForReply: false } }, async ($, on) => {
+  const seen = world(on)
+  const result = await turnOf($, seen, 'T1', QUESTION)
+  expect(result).toContain('write it now, in full, as plain text with no tool call')
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen)).toEqual([])
+  expect(modLog(seen)).not.toContain('reply asked for')
+})
+
+test('reply first: where the reply prompt is dropped, the compaction runs at once', async ($, on) => {
+  const seen = world(on)
+  seen.dropPlugin = 'the session is closing'
+  await turnOf($, seen, 'T1', QUESTION)
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen)).toEqual([])
+  expect(modLog(seen)).toContain('reply prompt did not start: the session is closing')
+  expect(modLog(seen)).toContain('compacting without the reply: its prompt was dropped')
+})
+
+test('reply first: a reply prompt that starts no turn within 60 s lets the compaction run', async ($, on) => {
+  const seen = world(on)
+  seen.hold = true // the prompt is sent and its turn never starts
+  await turnOf($, seen, 'T1', QUESTION)
+  expect(seen.held.length).toBe(1)
+  await seen.clock.advance(ASK_WAIT_MS - 1)
+  expect(seen.compacts).toBe(0)
+  await seen.clock.advance(1)
+  expect(seen.compacts).toBe(1)
+  expect(modLog(seen)).toContain('compacting without the reply: no turn started within 60 s')
+  // Where a host then runs the hook for the late prompt, it is withheld.
+  seen.hold = false
+  const late = await $.prompt.submit({ text: seen.held[0], origin: { kind: 'plugin' } } as never)
+  expect(JSON.stringify(late)).toContain('reply prompt dropped (the compaction it belonged to ran or was withdrawn)')
+  expect(asks(seen)).toEqual([])
+})
+
+test('reply first: the reply prompt gets no "has not run yet" note, and is withheld once the request is cancelled', async ($, on) => {
+  const seen = world(on)
+  seen.hold = true
+  await turnOf($, seen, 'T1', QUESTION)
+  seen.hold = false
+  // As a host does that runs the plugin's hook when the prompt is about to start.
+  const asHostDoes = () => $.prompt.submit({ text: seen.held[0], origin: { kind: 'plugin' } } as never)
+  await asHostDoes()
+  expect(asks(seen).length).toBe(1)
+  expect(JSON.stringify(asks(seen)[0]?.context ?? [])).not.toContain('has not run yet')
+  // Any other prompt that starts a turn first is told, and is asked to answer in the chat.
+  await $.prompt.submit({ text: 'something else' } as never)
+  const note = JSON.stringify(seen.prompts[seen.prompts.length - 1]?.context ?? [])
+  expect(note).toContain('has not run yet')
+  expect(note).toContain('So answer this prompt briefly, as text in the chat, and end your turn.')
+  expect(JSON.stringify(await $.tool.call({ tool: CANCEL } as never))).toContain('Compaction cancelled')
+  expect(JSON.stringify(await asHostDoes())).toContain('reply prompt dropped (the compaction it belonged to ran or was withdrawn)')
+  expect(asks(seen).length).toBe(1)
+  await seen.clock.advance(ASK_WAIT_MS)
+  expect(seen.compacts).toBe(0)
+})
+
+test('reply first: a stopped turn drops the request as before and is not asked', async ($, on) => {
+  const seen = world(on)
+  await $.prompt.submit({ text: QUESTION, origin: byPerson } as never)
+  await $.turn.start({ turnId: 'T1', text: QUESTION })
+  expect(JSON.stringify(await $.tool.call({ tool: TOOL, carry: 'c' } as never))).toContain('you gave no resume')
+  await $.turn.complete(stopped('T1'))
+  await seen.clock.advance(ASK_WAIT_MS)
+  expect(seen.compacts).toBe(0)
+  expect(asks(seen)).toEqual([])
+  expect(modLog(seen)).toContain('dropped (turn ended: aborted)')
+})
+
+test('reply first: a turn the plugin had to end is compacted without asking', async ($, on) => {
+  const seen = world(on)
+  await $.prompt.submit({ text: QUESTION, origin: byPerson } as never)
+  await $.turn.start({ turnId: 'T1', text: QUESTION })
+  await $.tool.call({ tool: TOOL, carry: 'c' } as never)
+  const refused = JSON.stringify(await $.tool.call({ tool: WORK } as never))
+  expect(refused).toContain('if the chat does not show your reply to the user yet, write it first, in full')
+  for (let i = 0; i < 5; i++) await $.tool.call({ tool: WORK } as never)
+  await seen.clock.settle()
+  expect(seen.aborted).toEqual(['T1'])
+  await $.turn.complete(stopped('T1'))
+  await seen.clock.settle()
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen)).toEqual([])
+})
+
+test('reply first: the tool description and both reminder notes put the reply before the call', { options: remindAt }, async ($, on) => {
+  const seen = world(on)
+  const described: string[] = []
+  on('tool.register', ($, e) => {
+    described.push(String((e as { description?: string }).description))
+    return { value: undefined } as never
+  })
+  on('session.start', () => ({ cwd: '/proj' }))
+  await $.session.start({ cwd: '/proj', surface: null, isInteractive: false } as never)
+  const mine = described.find(d => d.startsWith('Compact your own context')) ?? ''
+  expect(mine).toContain('A reply this turn owes the user comes before the call: write it in full as text in the chat')
+  expect(mine).toContain('or, when the work is not finished, give `resume` and reply after the compaction')
+  await $.turn.start({ turnId: 'T1', text: 'work' })
+  seen.usage = 120_000
+  const first = JSON.stringify(await $.tool.call({ tool: WORK } as never))
+  expect(first).toContain('If this turn owes the user a reply, write it first, in full, as text in the chat (a file is not a reply)')
+  expect(first).toContain('call request_compaction as the last action of this turn')
+  seen.usage = 141_000
+  const again = JSON.stringify(await $.tool.call({ tool: WORK } as never))
+  expect(again).toContain('write it in the chat before the call, in full, or give `resume`')
+})
+
+test('reply first: with blockToolsAfterRequest off, the reminder and the reply prompt fit', { options: { blockToolsAfterRequest: false } }, async ($, on) => {
+  const seen = world(on)
+  await $.prompt.submit({ text: QUESTION, origin: byPerson } as never)
+  await $.turn.start({ turnId: 'T1', text: QUESTION })
+  await $.tool.call({ tool: TOOL, carry: 'c' } as never)
+  const res = JSON.stringify(await $.tool.call({ tool: WORK } as never))
+  expect(res).toContain('Finish now: with the reply this turn still owes the user, if any, as plain text, else with one short line.')
+  await $.turn.complete(endedWith('T1', SHORT))
+  await seen.clock.settle()
+  expect(asks(seen).length).toBe(1)
+  expect(asks(seen)[0]?.text).not.toContain('Your other tool calls stay refused')
+  await replyTurn($, seen, 'T2', LONG)
+  expect(seen.compacts).toBe(1)
 })

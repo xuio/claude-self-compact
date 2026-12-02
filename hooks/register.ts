@@ -69,6 +69,18 @@ import type { EngineInterface as Engine, Register, SessionMessage } from 'claude
 //   - instructionsFile: a file whose text joins alwaysInstructions on every
 //     compaction the plugin starts or sees, read fresh each time.
 //
+// The reply comes first. A model that is told to compact tends to save its answer to a
+// file, request the compaction and end the turn with one line: the person who asked gets
+// no answer. So every text that asks for a compaction says that the reply to the user is
+// written first, in the chat. And as a safety net (askForReply, on by default): when a
+// main-loop turn that a person's prompt started ends normally with a request made in it,
+// no resume and no text block of MIN_REPLY characters or more, the compaction does not
+// start. The plugin submits one prompt that asks for the reply, and the compaction runs
+// when that turn ends. Asked once per request; not after a forced end, not with a resume
+// (the work goes on after the compaction), not for turns that a notification, a schedule,
+// another session or a plugin started. A prompt that is dropped, fails or starts no turn
+// within ASK_WAIT_MS lets the compaction run without the reply.
+//
 // The reminder point can differ per chat. remindAtTokens is the default for every
 // chat; a chat's own value replaces it there (0 = no reminder in that chat) and is
 // kept in $.store under the session id, so it comes back when the chat is resumed.
@@ -107,6 +119,15 @@ const SETTLE_MS = 1500 // how long the resume prompt waits for another turn to s
 const STALL_MS = 10 * 60_000 // a held resume prompt is decided after this long without a main-loop tool call
 const RESUME_NOTE =
   '\n\n(Queued when the compaction finished; the same text is in the carry block. Skip what you already did.)'
+const MIN_REPLY = 200 // a turn whose longest text block is shorter has not answered (seen: 43 to 60 against 2,000 and more)
+const ASK_WAIT_MS = 60_000 // a reply prompt that starts no turn within this lets the compaction run
+const ASK_QUOTE = 500 // how much of the person's prompt the reply prompt quotes
+const PROBE = 200 // how much of it is looked for in the chat, to find where the turn began
+// The kinds of prompt a person wrote: typed at the terminal, sent from a phone or the web,
+// through an SDK host (the desktop app is one), a channel or a ping from Slack, the
+// follow-up to their own action in the app (a button), or one the engine could not
+// classify (its own unstamped notices are isMeta and do not count).
+const PERSON = ['composer', 'bridge', 'sdk', 'channel', 'slack-ping', 'auto-continuation', 'unclassified']
 const FIELDS = ['instructions', 'carry', 'resume'] as const
 // Keys a tool.call input carries beside the tool's own arguments.
 const RESERVED = ['tool', 'consent', 'tool_use_id', 'agentId', 'requestMeta']
@@ -121,6 +142,7 @@ type Job = {
   refused: number   // tool calls refused (or reminded) while this request waited
   forced?: boolean  // the plugin is ending the turn itself, so that the compaction can run
   auto?: number     // an own compaction: the context size that started it
+  asked?: boolean   // the reply prompt was sent for it (once per request)
 }
 // A resume prompt after a compaction, until its turn starts or it is dropped.
 type Resume = {
@@ -143,10 +165,12 @@ type Config = {
   blockTools: boolean
   allowAfter: string[]
   resumeSkip: number
+  askReply: boolean
 }
 
 let cfg: Config = {
   resumeSkip: 10,
+  askReply: true,
   remindAt: 0,
   autoAt: 0,
   minIntervalMs: 0,
@@ -172,6 +196,10 @@ let autoUnmeasured = false     // an own compaction ran and its result size is n
 let autoHeld = false           // an own compaction left the context above the threshold
 let resume: Resume | undefined // the resume prompt of the last compaction, held back or sent
 let stale: Resume | undefined  // a sent resume prompt that was dropped before its turn started
+// The last prompt a person wrote that started a main-loop turn, and that turn (IDLE until it starts).
+let asked: { text: string; turn: string } | undefined
+let ask: { text: string; job: Job } | undefined // the reply prompt that was sent, and the request it holds
+let startedBy: string | undefined // who sent the last prompt that arrived while no turn was open (for the log)
 const warned = new Set<string>() // log lines written once per session
 let logTail: Promise<void> = Promise.resolve()
 
@@ -188,15 +216,22 @@ const laterTurnNote = () =>
   'because this prompt started a turn first. It runs when this turn ends, with the ' +
   'instructions, carry and resume you wrote before this prompt' +
   (cfg.blockTools ? '; until then your other tool calls are refused' : '') +
-  '. So answer briefly and end your turn. If this prompt changes your next step, call ' +
+  '. So answer this prompt briefly, as text in the chat, and end your turn. If it changes your next step, call ' +
   'request_compaction again first (it replaces the carry and resume, so put what this ' +
   'prompt asks into them); if it cannot wait, call cancel_compaction and handle it.'
 
-// What a refused tool call answers while a request waits.
-const refusal = (tool: string, count: number) =>
+// What a refused tool call answers while a request waits. `reply`: the turn may still
+// owe the person a reply (their prompt started it and the request has no resume).
+const refusal = (tool: string, count: number, reply: boolean) =>
   `Not run (${tool}): you scheduled a compaction with request_compaction, and it can only ` +
-  'run once this turn has ended. End your turn now with one short line; your carry and resume ' +
-  'bring you back to this work right after the compaction. If only your next step changed, ' +
+  'run once this turn has ended. ' +
+  (reply
+    ? 'End your turn now: if the chat does not show your reply to the user yet, write it ' +
+      'first, in full, as plain text (what you wrote to a file is not shown there), then ' +
+      'stop. Your carry brings you back to this work right after the compaction. '
+    : 'End your turn now with one short line; your carry and resume ' +
+      'bring you back to this work right after the compaction. ') +
+  'If only your next step changed, ' +
   'call request_compaction again with the new carry and resume. If this call has to happen ' +
   'first, call cancel_compaction, do the work, then request the compaction again.' +
   (count >= 3 ? ` This is refusal ${count} in a row: stop calling tools and end the turn.` : '')
@@ -206,9 +241,49 @@ const FORCED =
   'compaction you requested runs. Your carry and resume bring you back to this work.'
 
 const REMINDER =
-  'self-compact: a compaction you requested is waiting for this turn to end. Finish with one ' +
-  'short line now, or call cancel_compaction if you have to keep working: every further call ' +
+  'self-compact: a compaction you requested is waiting for this turn to end. Finish now: with ' +
+  'the reply this turn still owes the user, if any, as plain text, else with one short line. ' +
+  'Or call cancel_compaction if you have to keep working: every further call ' +
   'grows the context the compaction was meant to shrink.'
+
+// The plugin's own prompt after a turn that ended with a request and no reply to the
+// person's prompt `text`. Its turn is what the compaction then waits for.
+const askPrompt = (text: string) => {
+  const said = text.trim()
+  return (
+    'self-compact: your last turn ended with a compaction request, but the chat shows no ' +
+    'reply to the message that started it:\n\n' +
+    `«${said.slice(0, ASK_QUOTE)}${said.length > ASK_QUOTE ? ' […]' : ''}»\n\n` +
+    'Write that reply now, in full, as plain text in the chat: what you wrote to a file or ' +
+    'into the carry is not shown to the user. ' +
+    (cfg.blockTools ? 'Your other tool calls stay refused, so write it from what you already know. ' : '') +
+    'If the chat does show your reply, write only: Already answered. The compaction runs ' +
+    'when this turn ends, with the instructions and carry you wrote.'
+  )
+}
+
+// Whether a submitted prompt is a person's own words (see PERSON), and not a slash
+// command or a notice of the engine. A plugin's prompt counts only when it was
+// submitted as the person's words.
+const fromPerson = (e: { origin?: unknown; isMeta?: boolean; command?: unknown }) => {
+  const o = e.origin as { kind?: unknown; asUser?: unknown } | undefined
+  return (
+    !e.isMeta &&
+    e.command === undefined &&
+    typeof o?.kind === 'string' &&
+    (PERSON.includes(o.kind) || (o.kind === 'plugin' && o.asUser === true))
+  )
+}
+
+// Who sent a prompt, for the log: its origin kind, and whether it is a notice or a command.
+const sender = (e: { origin?: unknown; isMeta?: boolean; command?: unknown }) => {
+  const kind = (e.origin as { kind?: unknown } | undefined)?.kind
+  return (
+    (typeof kind === 'string' ? kind : 'no origin') +
+    (e.isMeta ? ', a notice' : '') +
+    (e.command !== undefined ? ', a slash command' : '')
+  )
+}
 
 // Whether `tool` stays allowed while a request waits: the two tools of this
 // plugin, and the names in allowAfterRequest (a trailing * matches a prefix).
@@ -234,10 +309,14 @@ const remindNote = (tokens: number, again: boolean, point: { tokens: number; own
   (again
     ? `self-compact: your context has grown to ${kilo(tokens)} tokens and no compaction is ` +
       `requested (${point.own ? "this chat's " : ''}reminder point ${count(point.tokens)}). Write durable state to files now, then ` +
-      'call request_compaction with your carry and next step, and end the turn.'
+      'call request_compaction with your carry and next step, and end the turn. If the user ' +
+      'is waiting for a reply from this turn, write it in the chat before the call, in full, ' +
+      'or give `resume` so that the work and the reply follow the compaction.'
     : `self-compact: your context holds ${kilo(tokens)} tokens, past ${point.own ? "this chat's" : 'the'} reminder point of ` +
-      `${count(point.tokens)}. Finish the step in hand, write durable state to files, and call ` +
-      'request_compaction as the last action of this turn.') +
+      `${count(point.tokens)}. Finish the step in hand. If this turn owes the user a reply, ` +
+      'write it first, in full, as text in the chat (a file is not a reply); if the work is ' +
+      'not finished, give `resume` so that it goes on after the compaction. Then write ' +
+      'durable state to files and call request_compaction as the last action of this turn.') +
   (!cfg.autoAt
     ? ''
     : tokens >= cfg.autoAt
@@ -840,6 +919,86 @@ function start($: Engine, job: Job, turnId: string) {
   })
 }
 
+// The longest text block the main agent wrote to the chat in the turn that `prompt`
+// started: the turn's final text (`answer`), and, when that is short, the assistant
+// messages after the prompt (a reply written before the request is not the final text).
+// Where the prompt is not found, the turn is taken to begin at the last user message
+// that is not a tool result; where the chat cannot be read, the final text decides.
+async function longestReply($: Engine, prompt: string, answer: string) {
+  let longest = answer.trim().length
+  if (longest >= MIN_REPLY) return longest
+  let messages: readonly SessionMessage[]
+  try {
+    messages = await $.session.messages()
+  } catch {
+    return longest
+  }
+  const typed = (m: SessionMessage) => m.role === 'user' && !m.toolResults?.length && m.text.trim() !== ''
+  const probe = prompt.trim().slice(0, PROBE)
+  let from = -1
+  for (let i = messages.length - 1; i >= 0 && from < 0; i--) {
+    const m = messages[i]
+    if (m && probe && typed(m) && m.text.includes(probe)) from = i
+  }
+  for (let i = messages.length - 1; i >= 0 && from < 0; i--) {
+    const m = messages[i]
+    if (m && typed(m)) from = i
+  }
+  for (const m of messages.slice(from + 1)) {
+    if (m.role === 'assistant') longest = Math.max(longest, m.text.trim().length)
+  }
+  return longest
+}
+
+// The person's prompt that the main-loop turn `e` still owes a reply, or undefined:
+// their prompt started the turn, `job` was requested in it without a resume, the turn
+// ended by itself, and no text block of MIN_REPLY characters was written. Once per request.
+async function replyOwed($: Engine, job: Job, e: { turnId: string; answer?: string }) {
+  const from = asked
+  if (!cfg.askReply || job.resume || job.asked || job.forced || job.auto !== undefined) return undefined
+  if (job.turn !== e.turnId) return undefined
+  // The log says why a turn was not asked: which prompt started it, or how much it wrote.
+  if (from?.turn !== e.turnId) {
+    await log($, `no reply check for turn ${e.turnId}: no person's message started it (the last prompt to start a turn: ${startedBy ?? 'none seen'})`)
+    return undefined
+  }
+  const longest = await longestReply($, from.text, e.answer ?? '')
+  if (longest >= MIN_REPLY) {
+    await log($, `turn ${e.turnId} wrote ${longest} characters of text for the person who started it`)
+    return undefined
+  }
+  await log($, `turn ${e.turnId} ends with a request, no resume and at most ${longest} characters of text for the person who started it`)
+  return from.text
+}
+
+// Asks for the reply the ended turn owes (`text`: the person's prompt) and leaves `job`
+// pending: the compaction runs at the end of the turn this prompt starts. Not awaited:
+// the prompt resolves only when its turn starts. A prompt that is dropped, fails or
+// starts no turn within ASK_WAIT_MS must not keep the request waiting for good.
+function askReply($: Engine, job: Job, text: string, turnId: string) {
+  job.asked = true
+  const mine = { text: askPrompt(text), job }
+  ask = mine
+  const unasked = (why: string) => {
+    if (pending !== job || running || scheduled === job || openTurn !== undefined) return
+    void log($, `compacting without the reply: ${why}`)
+    start($, job, turnId)
+  }
+  void log($, `reply asked for before compacting (the request of turn ${turnId} stays pending)`)
+  void $.prompt
+    .submit({ text: mine.text })
+    .then(res => {
+      if (ask === mine) ask = undefined
+      if (res.drop === undefined) return log($, 'reply prompt started its turn')
+      return log($, `reply prompt did not start: ${res.drop}`).then(() => unasked('its prompt was dropped'))
+    })
+    .catch(err => {
+      if (ask === mine) ask = undefined
+      return log($, `reply prompt failed: ${String(err).slice(0, 300)}`, true).then(() => unasked('its prompt failed'))
+    })
+  $.clock.after(ASK_WAIT_MS, () => unasked(`no turn started within ${ASK_WAIT_MS / 1000} s`))
+}
+
 // After an own compaction: when its result is still at or above the threshold,
 // hold until the context has been below it once (no loop). Where the size after
 // it is not reported, the next measurement at a turn's end decides.
@@ -901,6 +1060,7 @@ export const register: Register = (on, options) => {
     blockTools: options.blockToolsAfterRequest !== false && options.blockToolsAfterRequest !== 'false',
     allowAfter: (str(options.allowAfterRequest) ?? '').split(/[\s,]+/).filter(Boolean),
     resumeSkip: Math.floor(num(options.resumeSkipAfterToolCalls, 10)),
+    askReply: options.askForReply !== false && options.askForReply !== 'false',
   }
   const limits = [
     cfg.burstLimit && `after ${cfg.burstLimit} self-compactions within ${cfg.burstWindowMs / 60_000} min`,
@@ -919,7 +1079,11 @@ export const register: Register = (on, options) => {
       description:
         'Compact your own context (the same as the user typing /compact; the visible chat ' +
         'history is kept). The compaction runs right after your current turn ends, so call ' +
-        'this as the last action of a turn and then end the turn with one short line. ' +
+        'this as the last action of a turn. A reply this turn owes the user comes before the ' +
+        'call: write it in full as text in the chat (what you wrote to a file is not shown ' +
+        'there), or, when the work is not finished, give `resume` and reply after the ' +
+        'compaction. After the call, end the turn with one short line; if that reply is ' +
+        'still missing then, write it as plain text instead. ' +
         'Before calling, make sure durable state lives in files. `instructions`: what the ' +
         'summary must keep. `carry`: text you need verbatim afterwards (ids, paths, the exact ' +
         'next step); it is placed after the summary unchanged. `resume`: optional prompt that ' +
@@ -1075,10 +1239,19 @@ export const register: Register = (on, options) => {
       pending.resume ? `resume ${pending.resume.length} chars` : 'no resume: after it the session waits for the user',
       size,
     ].filter(Boolean).join('; ')
+    // A person's prompt started this turn and nothing follows the compaction: the reply
+    // has to be in the chat before the turn ends.
+    const owes = !pending.resume && openTurn !== undefined && asked?.turn === openTurn
     return {
       result:
         `Compaction ${replaced ? 'request replaced' : 'scheduled'} (${got}): it runs when this turn ends. ` +
-        'End your turn now with one short line; do not start new work in this turn.' +
+        (owes
+          ? 'A message from the user started this turn and you gave no resume. If your reply ' +
+            'to it is not yet written as text in this turn, write it now, in full, as plain ' +
+            'text with no tool call (what you wrote to a file is not shown in the chat), then ' +
+            'end the turn. If it is written, end your turn now with one short line. Do not ' +
+            'start new work in this turn.'
+          : 'End your turn now with one short line; do not start new work in this turn.') +
         (cfg.blockTools ? ' Until the compaction has run, your other tool calls are refused.' : ''),
     }
   }).catch(() => ({ result: 'self-compact failed internally; nothing was scheduled.' }))
@@ -1162,7 +1335,8 @@ export const register: Register = (on, options) => {
     }
     if (cfg.blockTools) {
       await log($, `refused ${input.tool}: the request waits for the turn to end (${job.refused})`)
-      return { deny: refusal(input.tool, job.refused) }
+      const reply = !job.resume && (job.asked === true || (openTurn !== undefined && asked?.turn === openTurn))
+      return { deny: refusal(input.tool, job.refused, reply) }
     }
     const res = await run()
     if (res.deny !== undefined) return res
@@ -1212,13 +1386,27 @@ export const register: Register = (on, options) => {
         return { drop: `self-compact: resume prompt dropped (${since} tool calls after it was queued)` }
       }
     }
+    // Our own reply prompt, in such a host: withheld when its request is gone (it ran, or
+    // was replaced or cancelled). Otherwise it gets no "still scheduled" note: its own
+    // text says that the compaction waits for this turn.
+    const own = ask !== undefined && e.origin?.kind === 'plugin' && e.text === ask.text
+    if (own && (pending !== ask?.job || running)) {
+      ask = undefined
+      await log($, 'reply prompt dropped: its request ran or was withdrawn')
+      return { drop: 'self-compact: reply prompt dropped (the compaction it belonged to ran or was withdrawn)' }
+    }
+    // A person's prompt that starts a turn: that turn owes them a reply (see replyOwed).
+    const starts = e.turnId === undefined && openTurn === undefined
+    if (starts) startedBy = sender(e)
+    const mine = fromPerson(e) && starts ? { text: e.text, turn: IDLE } : undefined
+    if (mine) asked = mine
     const notes: string[] = []
     if (lost && !pending && !running) {
       notes.push(lostNote(lost))
       await log($, `told the model: the request did not run (${lost})`)
       lost = undefined
     }
-    if (pending && !running) {
+    if (pending && !running && !own) {
       const turn = e.turnId ?? openTurn ?? IDLE
       if (pending.noted !== turn) {
         pending.noted = turn
@@ -1234,7 +1422,10 @@ export const register: Register = (on, options) => {
       const note = await reminder($, IDLE)
       if (note) notes.push(note)
     }
-    return notes.length ? next({ ...e, context: [...(e.context ?? []), ...notes] }) : next(e)
+    const res = await (notes.length ? next({ ...e, context: [...(e.context ?? []), ...notes] }) : next(e))
+    // A prompt that did not enter starts no turn.
+    if (mine && asked === mine && res.drop !== undefined) asked = undefined
+    return res
   }).catch(($, e, next) => next(e))
 
   on('turn.start', ($, e, next) => {
@@ -1249,6 +1440,8 @@ export const register: Register = (on, options) => {
     // The prompt that got the note while the session was idle started this turn.
     if (pending?.noted === IDLE) pending.noted = e.turnId
     if (reminded === IDLE) reminded = e.turnId
+    // And the person's prompt that was submitted while the session was idle.
+    if (asked?.turn === IDLE) asked.turn = e.turnId
     return next(e)
   })
 
@@ -1276,7 +1469,17 @@ export const register: Register = (on, options) => {
       return done
     }
     if (scheduled === pending) return done
-    start($, pending, e.turnId)
+    // The reply comes first: a turn a person started that ends without one is asked for
+    // it, and the compaction waits for that turn's end.
+    const job = pending
+    const owed = await replyOwed($, job, e).catch(() => undefined)
+    // A new request, a cancel or the compaction itself may have come while the chat was read.
+    if (pending !== job || running || scheduled === job) return done
+    if (owed !== undefined && openTurn === undefined) {
+      askReply($, job, owed, e.turnId)
+      return done
+    }
+    start($, job, e.turnId)
     return done
   })
 

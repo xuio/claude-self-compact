@@ -46,7 +46,9 @@ access and may change between releases.
 ## Use
 
 The plugin adds the tool `mcp__self-compact__request_compaction`. Claude calls it as the
-last action of a turn; the compaction runs when the turn ends. Calling it again in the same turn
+last action of a turn; the compaction runs when the turn ends. A reply the turn owes you comes
+before the call, in full, as text in the chat (see "The reply comes first"). Calling it again
+in the same turn
 replaces the request (fields left out are dropped), and `mcp__self-compact__cancel_compaction`
 cancels it; both are too late once the compaction has started. After the request, Claude's
 other tool calls are refused until the compaction has run, so that the turn really ends (see
@@ -121,6 +123,43 @@ off: the calls run, and Claude only reads a reminder beside each result.
 Tell Claude to make `request_compaction` the only tool call of its message. A call issued in
 the same message but run after it is refused like any other.
 
+## The reply comes first
+
+A model that is told to compact tends to save its answer to a file, request the compaction and
+end the turn with one line such as "Context saved." The person who asked gets no answer, and
+the chat waits (seen in use: one chat did this in three of four compactions). A file is not a
+reply: the chat does not show it.
+
+Since 0.7.1 the plugin does two things about it.
+
+1. **Every text that asks for a compaction says so.** The reminder note, the tool's
+   description, the tool's answer, the refusal of further tool calls and the note beside a
+   later prompt all say that the reply to the user is written first, in full, as text in the
+   chat. Where the work is not finished, Claude gives `resume` and replies after the
+   compaction.
+2. **A safety net, `askForReply`, on by default.** When a turn that a person's message
+   started ends with a request made in it, no `resume` and no text block of 200 characters or
+   more, the compaction does not start yet. The plugin sends one prompt that quotes the first
+   500 characters of the person's message and asks for the reply; the compaction runs when
+   that turn ends, with the instructions and carry of the request. If the chat does show the
+   reply (a true answer can be shorter than 200 characters), Claude writes only "Already
+   answered." and the cost is one short extra turn.
+
+The plugin asks once per request. If its prompt is dropped or starts no turn within 60
+seconds, the compaction runs without the reply, so that a request never waits for good. It
+does not ask when the request has a `resume` (the work and the reply follow the compaction),
+when the turn was stopped, when the plugin had to end the turn, when the plugin compacts by
+itself (`autoCompactAtTokens`), or when something other than a person started the turn: a
+task notification, a schedule, another session, a plugin, a slash command.
+
+A person's message is one typed at the terminal, sent from the desktop app or an SDK host,
+from the phone or the web, through a channel or a Slack ping, or the follow-up to a button the
+person clicked. The plugin reads this from the origin the host gives each prompt. A host that
+labels a person's messages in another way gets the wording of point 1 but not the safety net;
+the log then names the label: `no reply check for turn …: no person's message started it (the
+last prompt to start a turn: <kind>)`. For a turn that was checked and had replied, the log
+says `turn … wrote N characters of text for the person who started it`.
+
 ## When Claude never asks
 
 The plugin acts when Claude asks. An agent that never asks runs into the host's automatic
@@ -130,8 +169,8 @@ they do nothing).
 
 - **`remindAtTokens`**: from this size on, Claude reads a firm one-line note once per turn,
   beside a tool result or beside the prompt that starts the turn: the context is past the
-  reminder point, finish the step in hand and call `request_compaction` as the last action of
-  the turn. In a long turn the note comes again each time the context has grown by another
+  reminder point, finish the step in hand, write the reply the turn owes the user in the chat
+  and call `request_compaction` as the last action of the turn. In a long turn the note comes again each time the context has grown by another
   20k tokens, in firmer words: write state to files now, request the compaction and end the
   turn. With `autoCompactAtTokens` set, the note also says from which size the plugin compacts
   by itself, and past that size that it will do so when the turn ends. Sub-agents never get
@@ -221,6 +260,7 @@ Set with `/config` (or `pluginConfigs` in `settings.json`):
 | `autoCompactAtTokens` | 0 | From this context size on, compact by itself at the end of a turn when no request waits. 0 = off. |
 | `blockToolsAfterRequest` | true | While a request waits, refuse the main agent's other tool calls. `false`: only remind. |
 | `allowAfterRequest` | empty | Tool names, separated by commas, that stay allowed while a request waits. A trailing `*` matches a prefix: `SendMessage, mcp__notes__*`. |
+| `askForReply` | true | When a turn that a person's message started ends with a request, no `resume` and no reply of 200 characters or more in the chat, ask for the reply first and compact when that turn ends. `false`: compact at once, as before 0.7.1. See "The reply comes first". |
 | `burstLimit` | 0 | Most self-compactions per window in one session. 0 = no limit. |
 | `burstWindowMinutes` | 30 | The window `burstLimit` counts over. |
 | `minContextTokens` | 0 | Smallest context worth compacting. 0 = no check. |
@@ -310,6 +350,13 @@ The log is a debugging aid, not a record.
 
 ## Changes since 0.3.2
 
+**0.7.1: the reply comes before the compaction.** A turn that a person's message started could
+end with the answer saved to a file, a compaction request and one line of text: the person got
+no answer (seen in use, in two chats). Every text that asks for a compaction now says that the
+reply is written first, in the chat. And the new option `askForReply` (on by default) holds a
+compaction back when such a turn ends without a reply, and asks for it once (see "The reply
+comes first"). Two new log lines say why a turn was not asked.
+
 **0.7.0: a reminder point per chat.** `remindAtTokens` was one value for every chat. A chat
 can now have its own: type `/compact-reminder 150k`, `off` or `default`, or ask Claude, which
 has the tool `compaction_reminder` for it. The value is kept under the chat's session id and
@@ -367,10 +414,11 @@ often did not.
   vanished without a word; Claude could believe its context had been compacted.
 - **Log lines carry the session id**, and one session's lines no longer overwrite each other.
 
-All of this is covered by the tests in `hooks/register.test.ts` (104 tests). The reminder at
-`remindAtTokens` has since run in live sessions. Ending a turn from the plugin, the plugin's
-own compaction, the instructions file and the reminder point per chat have only run in the
-test engine.
+All of this is covered by the tests in `hooks/register.test.ts` (120 tests), with one gap: the
+path where the plugin's own prompt fails with an error has no test (the test engine cannot make
+a prompt fail). The reminder at `remindAtTokens` has since run in live sessions. Ending a turn
+from the plugin, the plugin's own compaction, the instructions file, the reminder point per
+chat and the reply check of 0.7.1 have only run in the test engine.
 
 ## Develop
 
