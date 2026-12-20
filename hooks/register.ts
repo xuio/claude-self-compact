@@ -89,7 +89,8 @@ import type { EngineInterface as Engine, Register, SessionMessage } from 'claude
 // refused like any other tool while a request waits). After a change the next tool
 // result or prompt is checked against the new point. A chat's value goes when the
 // chat was not used for CHAT_KEEP_MS.
-// Every decision is logged to ~/.claude/self-compact/mod.log with the session id.
+// Every decision is logged to $CLAUDE_CONFIG_DIR/self-compact/mod.log (or
+// ~/.claude/self-compact/mod.log when CLAUDE_CONFIG_DIR is unset) with the session id.
 // Only failures show in the transcript; routine steps go to the debug log.
 
 const TOOL = 'request_compaction'
@@ -123,6 +124,10 @@ const MIN_REPLY = 200 // a turn whose longest text block is shorter has not answ
 const ASK_WAIT_MS = 60_000 // a reply prompt that starts no turn within this lets the compaction run
 const ASK_QUOTE = 500 // how much of the person's prompt the reply prompt quotes
 const PROBE = 200 // how much of it is looked for in the chat, to find where the turn began
+// T3 Code tools that deliver a reply to the person or submit a workflow turn's output
+// instead of (or in addition to) plain assistant text.
+const T3_SEND_TO_USER = 'mcp__t3-code__send_to_user'
+const T3_SUBMIT_OUTPUT = 'mcp__t3-code__t3_submit_output'
 // The kinds of prompt a person wrote: typed at the terminal, sent from a phone or the web,
 // through an SDK host (the desktop app is one), a channel or a ping from Slack, the
 // follow-up to their own action in the app (a button), or one the engine could not
@@ -395,10 +400,21 @@ const carryMessage = (text: string): SessionMessage => ({
   toolUses: [],
 })
 
+async function logPath($: Engine) {
+  const home = str(await $.env.get('HOME').catch(() => undefined))
+  const configDir = str(await $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined))
+  if (configDir) {
+    const dir = configDir.startsWith('~/') && home
+      ? `${home.replace(/[\\/]+$/, '')}/${configDir.slice(2)}`
+      : configDir
+    return `${dir.replace(/[\\/]+$/, '')}/self-compact/mod.log`
+  }
+  return home ? `${home.replace(/[\\/]+$/, '')}/.claude/self-compact/mod.log` : undefined
+}
+
 async function writeLog($: Engine, line: string) {
-  const home = await $.env.get('HOME')
-  if (!home) return
-  const path = `${home}/.claude/self-compact/mod.log`
+  const path = await logPath($)
+  if (!path) return
   const session = String(await $.session.id()).slice(0, 8)
   const old = (await $.fs.read(path).catch(() => '')).split('\n').filter(Boolean).slice(-LOG_KEEP)
   const stamp = new Date(await $.clock.now()).toISOString()
@@ -900,7 +916,8 @@ async function compact($: Engine, job: Job, turnId: string) {
     if (!own) lost = 'the /compact command failed'
     else await markAuto($)
     await log($, `${own}/compact via command.run rejected: ${String(err).slice(0, 300)}`, true)
-    $.ui.toast('Self-compaction failed; see ~/.claude/self-compact/mod.log')
+    const lp = await logPath($).catch(() => undefined)
+    $.ui.toast(`Self-compaction failed; see ${lp ?? '~/.claude/self-compact/mod.log'}`)
   }
 }
 
@@ -945,7 +962,16 @@ async function longestReply($: Engine, prompt: string, answer: string) {
     if (m && typed(m)) from = i
   }
   for (const m of messages.slice(from + 1)) {
-    if (m.role === 'assistant') longest = Math.max(longest, m.text.trim().length)
+    if (m.role !== 'assistant') continue
+    longest = Math.max(longest, m.text.trim().length)
+    for (const u of m.toolUses ?? []) {
+      if (u.isError) continue
+      if (u.tool === T3_SEND_TO_USER && typeof u.input?.message === 'string') {
+        longest = Math.max(longest, u.input.message.trim().length)
+      } else if (u.tool === T3_SUBMIT_OUTPUT) {
+        longest = Math.max(longest, MIN_REPLY)
+      }
+    }
   }
   return longest
 }

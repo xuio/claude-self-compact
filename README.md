@@ -10,7 +10,8 @@ usual workarounds (`/clear` plus a handoff file) lose the visible history. This 
 plugin *mods* API (function hooks, early access) to run the same compaction a typed `/compact`
 runs.
 
-Works in the terminal and in the **Claude desktop app's Code tab** (an SDK-hosted session).
+Works in the terminal, in the **Claude desktop app's Code tab**, and in **T3 Code** (SDK-hosted
+sessions).
 
 Its main use is a long-running coordinator of sub-agents: it compacts itself at a planned point
 instead of running into the automatic compaction mid-task. Sub-agents do not compact; they
@@ -117,7 +118,14 @@ So while a request waits, the plugin holds the main agent to it:
 Sub-agents are never refused: their work goes on while the main agent compacts.
 
 Two options change this. `allowAfterRequest` names tools that stay allowed, for example a
-host's end-of-turn tool or a notes tool. `blockToolsAfterRequest: false` switches the refusal
+host's end-of-turn tool or a notes tool (`mcp__ccd_turn__*` in Claude Desktop; in T3 Code,
+end-of-turn delivery and housekeeping tools such as `mcp__t3-code__send_to_user`,
+`mcp__t3-code__t3_submit_output`, `mcp__t3-code__link_pull_request`,
+`mcp__t3-code__link_pull_requests`, `mcp__t3-code__watch_pull_request`,
+`mcp__t3-code__unwatch_pull_request`, `mcp__t3-code__link_issue`,
+`mcp__t3-code__t3_thread_organize`, `mcp__t3-code__preview_close` and
+`mcp__t3-code__device_close` — avoid `mcp__t3-code__*`, which would also allow launching new
+delegates or threads). `blockToolsAfterRequest: false` switches the refusal
 off: the calls run, and Claude only reads a reminder beside each result.
 
 Tell Claude to make `request_compaction` the only tool call of its message. A call issued in
@@ -149,7 +157,9 @@ The plugin asks once per request. If its prompt is dropped or starts no turn wit
 seconds, the compaction runs without the reply, so that a request never waits for good. It
 does not ask when the request has a `resume` (the work and the reply follow the compaction),
 when the turn was stopped, when the plugin had to end the turn, when the plugin compacts by
-itself (`autoCompactAtTokens`), or when something other than a person started the turn: a
+itself (`autoCompactAtTokens`), when T3 Code's `mcp__t3-code__send_to_user` already delivered a
+message of 200 characters or more (or `mcp__t3-code__t3_submit_output` submitted a workflow
+turn's output), or when something other than a person started the turn: a
 task notification, a schedule, another session, a plugin, a slash command.
 
 A person's message is one typed at the terminal, sent from the desktop app or an SDK host,
@@ -287,6 +297,18 @@ A relative path is looked up in whichever project the session runs in, so each p
 supplies its own file, and a project you do not trust can supply one too. Give an absolute
 or `~/` path when the same text should apply everywhere.
 
+### T3 Code notes
+
+- **Auto-compact window**: T3 Code's Claude provider setting **Auto-compact after**
+  (`autoCompactWindow`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and overrides `settings.json`.
+  Keep it well above `remindAtTokens` / `autoCompactAtTokens` (or leave it empty to inherit
+  Claude's setting); otherwise Claude's built-in auto-compaction fires ~20–30k tokens below it
+  before `self-compact` reminds or compacts.
+- **Custom config directory**: when T3 Code launches Claude with a custom `homePath`
+  (`CLAUDE_CONFIG_DIR`), `mod.log` is written to `$CLAUDE_CONFIG_DIR/self-compact/mod.log`.
+- **End-of-turn tools**: add T3 Code's end-of-turn delivery and housekeeping tools to
+  `allowAfterRequest` (see "The turn has to end" above).
+
 ### Where the two "always" options do not reach
 
 They always apply to a compaction the plugin starts. For a typed `/compact` and for an
@@ -342,13 +364,21 @@ What Claude is told beside a prompt, each at most once per turn:
   hook skipped the compaction, or `/compact` failed): a note that nothing was compacted or
   carried.
 
-Every decision is logged to `~/.claude/self-compact/mod.log` (last 400 lines, each with the
+Every decision is logged to `$CLAUDE_CONFIG_DIR/self-compact/mod.log` (or
+`~/.claude/self-compact/mod.log` when `CLAUDE_CONFIG_DIR` is unset; last 400 lines, each with the
 first 8 characters of the session id) and to the debug log; only failures show in the
 transcript. The plugin API has no append, so the file is rewritten per line: lines of one
 session are written in order, but two sessions logging at the same moment can lose a line.
 The log is a debugging aid, not a record.
 
 ## Changes since 0.3.2
+
+**0.7.2: T3 Code support.** `mod.log` now follows `CLAUDE_CONFIG_DIR` when set (such as T3 Code's
+custom Claude `homePath`), falling back to `~/.claude/self-compact/mod.log`. `askForReply`
+recognizes replies sent through T3 Code's `mcp__t3-code__send_to_user` and workflow outputs
+submitted through `mcp__t3-code__t3_submit_output` (ignoring errored calls), so Claude is not
+asked to repeat a reply T3 Code already showed. Documented T3 Code `allowAfterRequest` tools and
+`autoCompactWindow` interaction.
 
 **0.7.1: the reply comes before the compaction.** A turn that a person's message started could
 end with the answer saved to a file, a compaction request and one line of text: the person got
@@ -414,7 +444,7 @@ often did not.
   vanished without a word; Claude could believe its context had been compacted.
 - **Log lines carry the session id**, and one session's lines no longer overwrite each other.
 
-All of this is covered by the tests in `hooks/register.test.ts` (120 tests), with one gap: the
+All of this is covered by the tests in `hooks/register.test.ts` (124 tests), with one gap: the
 path where the plugin's own prompt fails with an error has no test (the test engine cannot make
 a prompt fail). The reminder at `remindAtTokens` has since run in live sessions. Ending a turn
 from the plugin, the plugin's own compaction, the instructions file, the reminder point per

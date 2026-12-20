@@ -2094,3 +2094,83 @@ test('reply first: with blockToolsAfterRequest off, the reminder and the reply p
   await replyTurn($, seen, 'T2', LONG)
   expect(seen.compacts).toBe(1)
 })
+
+// 0.7.2: T3 Code support (CLAUDE_CONFIG_DIR log path, send_to_user / t3_submit_output in askForReply).
+const withTools = (text: string, toolUses: SessionMessage['toolUses']): SessionMessage => ({
+  role: 'assistant',
+  text,
+  toolUses,
+})
+
+test('mod.log follows CLAUDE_CONFIG_DIR when set (absolute and ~/)', async ($, on) => {
+  const seen = world(on, {}, false, { CLAUDE_CONFIG_DIR: '/custom/claude-3p/' })
+  await $.tool.call({ tool: TOOL, carry: 'c' } as never)
+  expect(seen.files['/custom/claude-3p/self-compact/mod.log'] ?? '').toContain('scheduled for end of turn')
+  expect(seen.files['/nonexistent-home/.claude/self-compact/mod.log']).toBeUndefined()
+})
+
+test('mod.log expands ~/ in CLAUDE_CONFIG_DIR against HOME', async ($, on) => {
+  const seen = world(on, {}, false, { CLAUDE_CONFIG_DIR: '~/.claude-3p' })
+  await $.tool.call({ tool: TOOL, carry: 'c' } as never)
+  expect(seen.files['/nonexistent-home/.claude-3p/self-compact/mod.log'] ?? '').toContain('scheduled for end of turn')
+  expect(seen.files['/nonexistent-home/.claude/self-compact/mod.log']).toBeUndefined()
+})
+
+test('reply first: T3 Code send_to_user counts as a reply unless short or errored', async ($, on) => {
+  const seen = world(on)
+  // Long message via send_to_user satisfies askForReply without repeating it in plain text.
+  seen.messages = [
+    said('user', QUESTION),
+    withTools('', [{ tool_use_id: 's1', tool: 'mcp__t3-code__send_to_user', input: { message: LONG } }]),
+    toolResult,
+    said('assistant', SHORT),
+  ]
+  await turnOf($, seen, 'T1', QUESTION)
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen)).toEqual([])
+  // A short send_to_user message does not satisfy MIN_REPLY.
+  seen.messages = [
+    said('user', QUESTION),
+    withTools('', [{ tool_use_id: 's2', tool: 'mcp__t3-code__send_to_user', input: { message: SHORT } }]),
+    toolResult,
+    said('assistant', SHORT),
+  ]
+  await turnOf($, seen, 'T2', QUESTION)
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen).length).toBe(1)
+  await replyTurn($, seen, 'T2R', LONG)
+  expect(seen.compacts).toBe(2)
+  // An errored send_to_user call does not count as delivered.
+  seen.messages = [
+    said('user', QUESTION),
+    withTools('', [{ tool_use_id: 's3', tool: 'mcp__t3-code__send_to_user', input: { message: LONG }, isError: true }]),
+    toolResult,
+    said('assistant', SHORT),
+  ]
+  await turnOf($, seen, 'T3', QUESTION)
+  expect(seen.compacts).toBe(2)
+  expect(asks(seen).length).toBe(2)
+})
+
+test('reply first: T3 Code t3_submit_output counts as a delivered result unless errored', async ($, on) => {
+  const seen = world(on)
+  seen.messages = [
+    said('user', QUESTION),
+    withTools('', [{ tool_use_id: 'o1', tool: 'mcp__t3-code__t3_submit_output', input: { json: '{"ok":true}' } }]),
+    toolResult,
+    said('assistant', SHORT),
+  ]
+  await turnOf($, seen, 'T1', QUESTION)
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen)).toEqual([])
+  // An errored t3_submit_output does not satisfy the check.
+  seen.messages = [
+    said('user', QUESTION),
+    withTools('', [{ tool_use_id: 'o2', tool: 'mcp__t3-code__t3_submit_output', input: { json: '{}' }, isError: true }]),
+    toolResult,
+    said('assistant', SHORT),
+  ]
+  await turnOf($, seen, 'T2', QUESTION)
+  expect(seen.compacts).toBe(1)
+  expect(asks(seen).length).toBe(1)
+})
