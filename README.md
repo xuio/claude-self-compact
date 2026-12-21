@@ -272,6 +272,7 @@ Set with `/config` (or `pluginConfigs` in `settings.json`):
 | `allowAfterRequest` | empty | Tool names, separated by commas, that stay allowed while a request waits. A trailing `*` matches a prefix: `SendMessage, mcp__notes__*`. |
 | `askForReply` | true | When a turn that a person's message started ends with a request, no `resume` and no reply of 200 characters or more in the chat, ask for the reply first and compact when that turn ends. `false`: compact at once, as before 0.7.1. See "The reply comes first". |
 | `t3ThreadRules` | true | In a T3 Code delegate, refuse requests and give no reminder and no own compaction; in a thread that another agent launched, send a request without `resume` back once. See "T3 Code notes". |
+| `t3DelegateNotesAt` | 150000 | In a T3 Code delegate, from this context size on, ask the agent to update its notes and keep working. 0 = off. |
 | `burstLimit` | 0 | Most self-compactions per window in one session. 0 = no limit. |
 | `burstWindowMinutes` | 30 | The window `burstLimit` counts over. |
 | `minContextTokens` | 0 | Smallest context worth compacting. 0 = no check. |
@@ -308,6 +309,13 @@ or `~/` path when the same text should apply everywhere.
   work on, and `remindAtTokens` and `autoCompactAtTokens` do nothing. Claude Code's automatic
   compaction runs inside the turn and is not touched, so leave it on; `alwaysInstructions` and
   `alwaysCarry` apply to it where the plugin's hook runs.
+- **Delegates are prepared for the automatic compaction.** From `t3DelegateNotesAt` (150k) on, a
+  note beside a tool result asks the delegate to update its notes file and keep working; it comes
+  again after every 50k tokens of growth, and anew after a compaction. After the summary the
+  delegate finds its brief verbatim (the prompt that began its work and, if another came later,
+  the latest one; 8,000 characters each) and the advice to read its notes and go on. `mod.log`
+  gets a line `compacted (auto, T3 delegate) <before> -> <after> tokens`. The brief is kept in
+  memory, so after a restart of the session only prompts since then are known.
 - **Launched threads need a next step.** In a thread that another agent launched
   (`t3_thread_launch`, ids that start with `mcp:launch:`), a request without `resume` is sent
   back once per turn; the same call again is accepted, for work that is finished.
@@ -384,6 +392,10 @@ session are written in order, but two sessions logging at the same moment can lo
 The log is a debugging aid, not a record.
 
 ## Changes since 0.3.2
+
+**0.9.0: T3 Code delegates are prepared for the automatic compaction.** A delegate is asked to
+save its notes from 150k tokens on (`t3DelegateNotesAt`), finds its brief verbatim after the
+compaction, and each compaction of a delegate is logged as such.
 
 **0.8.0: T3 Code delegates keep working.** A delegate that compacted itself ended its turn, and
 T3 Code reported the unfinished task as completed to the parent (seen in 13 self-compactions of
@@ -463,7 +475,7 @@ often did not.
   vanished without a word; Claude could believe its context had been compacted.
 - **Log lines carry the session id**, and one session's lines no longer overwrite each other.
 
-All of this is covered by the tests in `hooks/register.test.ts` (132 tests), with one gap: the
+All of this is covered by the tests in `hooks/register.test.ts` (137 tests), with one gap: the
 path where the plugin's own prompt fails with an error has no test (the test engine cannot make
 a prompt fail). The reminder at `remindAtTokens` has since run in live sessions. Ending a turn
 from the plugin, the plugin's own compaction, the instructions file, the reminder point per

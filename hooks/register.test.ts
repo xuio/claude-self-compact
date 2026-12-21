@@ -2205,7 +2205,9 @@ test('T3 Code delegate: no reminder and no own compaction', { options: t3Sizes }
   const seen = world(on, {}, false, DELEGATE)
   seen.usage = 180_000
   await t3Turn($, async () => {
-    expect(JSON.stringify(await $.tool.call({ tool: WORK } as never))).not.toContain('self-compact')
+    const res = JSON.stringify(await $.tool.call({ tool: WORK } as never))
+    expect(res).not.toContain('reminder point')
+    expect(res).not.toContain('call request_compaction')
   })
   await seen.clock.advance(5000)
   expect(seen.compacts).toBe(0)
@@ -2252,4 +2254,63 @@ test('T3 Code launched thread: a request with resume is accepted at once', async
 test('t3ThreadRules off: a delegate is treated like any other chat', { options: { t3ThreadRules: false } }, async ($, on) => {
   world(on, {}, false, DELEGATE)
   expect(JSON.stringify(await $.tool.call({ tool: TOOL } as never))).toContain('Compaction scheduled')
+})
+
+// 0.9.0: a delegate is prepared for the automatic compaction.
+const worked = async ($: Parameters<TestBody>[0]) => JSON.stringify(await $.tool.call({ tool: WORK } as never))
+const SAVE = 'Update your notes file now'
+
+test('T3 Code delegate: asked to save its notes from 150k on, again after 50k, and anew after a compaction', async ($, on) => {
+  const seen = world(on, {}, false, DELEGATE)
+  await $.turn.start({ turnId: 'T1' } as never)
+  seen.usage = 149_000
+  expect(await worked($)).not.toContain(SAVE)
+  seen.usage = 151_000
+  const note = await worked($)
+  expect(note).toContain(SAVE)
+  expect(note).toContain('keep working')
+  seen.usage = 200_000
+  expect(await worked($)).not.toContain(SAVE)
+  seen.usage = 201_000
+  expect(await worked($)).toContain(SAVE)
+  await $.session.compact({ trigger: 'auto', messages: [hello] })
+  seen.usage = 155_000 // the first size reported after it is past the point again
+  expect(await worked($)).toContain(SAVE)
+})
+
+test('T3 Code delegate: t3DelegateNotesAt sets the point, 0 switches the note off', { options: { t3DelegateNotesAt: 0 } }, async ($, on) => {
+  const seen = world(on, {}, false, DELEGATE)
+  seen.usage = 300_000
+  expect(await worked($)).not.toContain(SAVE)
+})
+
+test('T3 Code: an ordinary thread gets no save-your-notes note', async ($, on) => {
+  const seen = world(on, {}, false, { T3CODE_THREAD_ID: 'import:claudeAgent:abc' })
+  seen.usage = 300_000
+  expect(await worked($)).not.toContain(SAVE)
+})
+
+test('T3 Code delegate: the brief and the latest order follow the summary verbatim, and the log says so', async ($, on) => {
+  const seen = world(on, {}, false, DELEGATE)
+  await $.prompt.submit({ text: 'BRIEF: fix the parser', origin: { kind: 'sdk' } } as never)
+  await $.turn.start({ turnId: 'T1' } as never)
+  const one = await $.session.compact({ trigger: 'auto', messages: [hello] })
+  expect(one.messages?.[1]?.text).toContain('BRIEF: fix the parser')
+  expect(one.messages?.[1]?.text).toContain('read your notes')
+  expect(one.messages?.[1]?.text).not.toContain('The latest message')
+  expect(seen.instructions[0]).toContain('path of the notes file')
+  await $.turn.complete({ turnId: 'T1', answer: 'done', reason: 'answer', isAborted: false } as never)
+  await $.prompt.submit({ text: 'ORDER 2: also the lexer', origin: { kind: 'sdk' } } as never)
+  await $.turn.start({ turnId: 'T2' } as never)
+  const two = await $.session.compact({ trigger: 'auto', messages: [hello] })
+  expect(two.messages?.[1]?.text).toContain('BRIEF: fix the parser')
+  expect(two.messages?.[1]?.text).toContain('ORDER 2: also the lexer')
+  expect(JSON.stringify(seen.logs)).toContain('compacted (auto, T3 delegate)')
+})
+
+test('T3 Code: an ordinary thread gets no brief after a compaction', async ($, on) => {
+  world(on, {}, false, { T3CODE_THREAD_ID: 'import:claudeAgent:abc' })
+  await $.prompt.submit({ text: 'BRIEF: fix the parser', origin: { kind: 'sdk' } } as never)
+  const res = await $.session.compact({ trigger: 'auto', messages: [hello] })
+  expect(res.messages?.length).toBe(1)
 })

@@ -94,7 +94,11 @@ import type { EngineInterface as Engine, Register, SessionMessage } from 'claude
 // turn to end: a delegate that compacts itself hands back unfinished work. So a delegate
 // (delegate_task) is treated like a sub-agent: its request is refused, it gets no reminder
 // and no own compaction, and the host's automatic compaction, which runs inside the turn,
-// keeps its context in bounds. A thread another agent launched (t3_thread_launch) may be
+// keeps its context in bounds. For that compaction the delegate is prepared: from
+// t3DelegateNotesAt tokens on, a note beside a tool result asks it to save its state and
+// keep working (again after NOTES_STEP of growth, and anew after a compaction), and after
+// the summary it finds its brief (the prompt that began its work, and the latest one)
+// verbatim, with the advice to read its notes and go on. A thread another agent launched (t3_thread_launch) may be
 // used by a person too: it can compact, but a request without resume is sent back once.
 // Every decision is logged to $CLAUDE_CONFIG_DIR/self-compact/mod.log (or
 // ~/.claude/self-compact/mod.log when CLAUDE_CONFIG_DIR is unset) with the session id.
@@ -138,6 +142,7 @@ const T3_SUBMIT_OUTPUT = 'mcp__t3-code__t3_submit_output'
 // How the ids of T3 Code threads that an agent started begin (T3CODE_THREAD_ID).
 const T3_DELEGATE = 'thread:delegated-task:'
 const T3_LAUNCHED = 'mcp:launch:'
+const NOTES_STEP = 50_000 // a delegate's save-your-notes note comes again after this much growth
 // The kinds of prompt a person wrote: typed at the terminal, sent from a phone or the web,
 // through an SDK host (the desktop app is one), a channel or a ping from Slack, the
 // follow-up to their own action in the app (a button), or one the engine could not
@@ -182,12 +187,14 @@ type Config = {
   resumeSkip: number
   askReply: boolean
   t3Rules: boolean
+  notesAt: number
 }
 
 let cfg: Config = {
   resumeSkip: 10,
   askReply: true,
   t3Rules: true,
+  notesAt: 150_000,
   remindAt: 0,
   autoAt: 0,
   minIntervalMs: 0,
@@ -217,6 +224,8 @@ let stale: Resume | undefined  // a sent resume prompt that was dropped before i
 let asked: { text: string; turn: string } | undefined
 let ask: { text: string; job: Job } | undefined // the reply prompt that was sent, and the request it holds
 let resumeAsked: string | undefined // the turn whose request without resume was sent back (T3 launched threads)
+let notedAt = 0                // T3 delegate: the context size at the last save-your-notes note (0: none since a compaction)
+let brief: { first: string; latest: string } | undefined // T3 delegate: the prompts that gave it work
 let startedBy: string | undefined // who sent the last prompt that arrived while no turn was open (for the log)
 const warned = new Set<string>() // log lines written once per session
 let logTail: Promise<void> = Promise.resolve()
@@ -326,6 +335,30 @@ const DELEGATE_REFUSAL =
   'scheduled or changed. Do not end your turn for this: write your state to your notes file and ' +
   'keep working until the task is done. If your context fills up, Claude Code compacts it ' +
   'automatically inside the turn and you go on from there.'
+
+const notesNote = (tokens: number) =>
+  `self-compact: your context holds ${kilo(tokens)} tokens. Claude Code will compact it automatically ` +
+  'at some point, inside this turn, and details that are only in the context can get lost. Update your ' +
+  'notes file now (what is done, decisions and why, paths, running jobs, the exact next step), then keep ' +
+  'working. If you have no notes file yet, use the one your brief names, else one outside the repository. ' +
+  'Do not end your turn for this and do not request a compaction.'
+
+const DELEGATE_KEEP =
+  'This is a delegated task that goes on right after the compaction. Keep the path of the notes file, ' +
+  'what is done, what is left, running jobs and the exact next step.'
+
+const quoted = (text: string) => (text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}\n[cut here by self-compact: ${text.length} characters in all]` : text)
+
+// What a T3 Code delegate finds after the summary.
+const delegateCarry = () =>
+  join(
+    'You are a T3 Code delegate and your context was just compacted. Before you go on: read your notes ' +
+      'file, if you keep one, and check the state on disk (git status, running jobs) instead of redoing ' +
+      'work. If the task is not finished, keep working in this turn: T3 Code reports the task as finished ' +
+      'when the turn ends.',
+    brief && `Your brief, verbatim:\n\n${quoted(brief.first)}`,
+    brief && brief.latest !== brief.first ? `The latest message that gave you work, verbatim:\n\n${quoted(brief.latest)}` : undefined,
+  )
 
 const DELEGATE_POINT =
   'This is a T3 Code delegate thread: no compaction reminder comes here, whatever the reminder ' +
@@ -583,10 +616,26 @@ async function markAuto($: Engine) {
   await $.store.set(AUTO_KEY, { ...kept, [await $.session.id()]: now })
 }
 
+// The save-your-notes note of a T3 Code delegate, or undefined: from t3DelegateNotesAt on,
+// and again each time the context has grown by NOTES_STEP. A context below the point was
+// compacted (or is young): the next time past it, the note comes again.
+async function notesReminder($: Engine): Promise<string | undefined> {
+  const context = cfg.notesAt ? await contextNow($) : undefined
+  if (!context) return undefined
+  if (context.tokens < cfg.notesAt) {
+    notedAt = 0
+    return undefined
+  }
+  if (notedAt && context.tokens < notedAt + NOTES_STEP) return undefined
+  notedAt = context.tokens
+  await log($, `T3 delegate asked to save its notes: context ${context.tokens} tokens, t3DelegateNotesAt ${cfg.notesAt}`)
+  return notesNote(context.tokens)
+}
+
 // The remindAtTokens note for `turn`, or undefined: once per turn, and again in
 // the same turn each time the context has grown by REMIND_STEP since the last note.
 async function reminder($: Engine, turn: string): Promise<string | undefined> {
-  if ((await t3Kind($)) === 'delegate') return undefined
+  if ((await t3Kind($)) === 'delegate') return notesReminder($)
   const seq = chatSeq
   const point = await remindPoint($)
   const context = point.tokens ? await contextNow($) : undefined
@@ -1128,6 +1177,7 @@ export const register: Register = (on, options) => {
     resumeSkip: Math.floor(num(options.resumeSkipAfterToolCalls, 10)),
     askReply: options.askForReply !== false && options.askForReply !== 'false',
     t3Rules: options.t3ThreadRules !== false && options.t3ThreadRules !== 'false',
+    notesAt: num(options.t3DelegateNotesAt, 150_000),
   }
   const limits = [
     cfg.burstLimit && `after ${cfg.burstLimit} self-compactions within ${cfg.burstWindowMs / 60_000} min`,
@@ -1436,14 +1486,16 @@ export const register: Register = (on, options) => {
   on('session.compact', async ($, e, next) => {
     if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
     const job = running
-    const always = await fixedInstructions($).catch(() => cfg.alwaysInstructions)
+    const delegate = (await t3Kind($)) === 'delegate'
+    const always = join(await fixedInstructions($).catch(() => cfg.alwaysInstructions), delegate ? DELEGATE_KEEP : undefined)
     const instructions = always && !(e.instructions ?? '').includes(always) ? join(e.instructions, always) : e.instructions
     const res = await next(instructions === e.instructions ? e : { ...e, instructions })
     if (res.skip !== undefined) return res
-    const carry = join(cfg.alwaysCarry, job && jobCarry(job))
+    if (delegate) notedAt = 0
+    const carry = join(cfg.alwaysCarry, delegate ? delegateCarry() : undefined, job && jobCarry(job))
     if (job) job.carried = true
     const sizes = res.tokensBefore ? ` ${res.tokensBefore} -> ${res.tokensAfter ?? '?'} tokens` : ''
-    await log($, `compacted (${e.trigger}${job ? ', self' : ''})${sizes}${carry ? `; carried ${carry.length} chars` : ''}`)
+    await log($, `compacted (${e.trigger}${job ? ', self' : ''}${delegate ? ', T3 delegate' : ''})${sizes}${carry ? `; carried ${carry.length} chars` : ''}`)
       .catch(() => {})
     return carry ? { ...res, messages: [...res.messages, carryMessage(carry)] } : res
   })
@@ -1484,6 +1536,8 @@ export const register: Register = (on, options) => {
     if (starts) startedBy = sender(e)
     const mine = fromPerson(e) && starts ? { text: e.text, turn: IDLE } : undefined
     if (mine) asked = mine
+    // A T3 Code delegate's brief, kept for its compactions.
+    if (mine && e.text.trim() && (await t3Kind($)) === 'delegate') brief = { first: brief?.first ?? e.text, latest: e.text }
     const notes: string[] = []
     if (lost && !pending && !running) {
       notes.push(lostNote(lost))

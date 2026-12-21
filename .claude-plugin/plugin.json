@@ -1,6 +1,6 @@
 {
   "name": "self-compact",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Lets Claude compact its own context (a real /compact: the chat history stays visible), carry text verbatim across it and resume itself",
   "author": {
     "name": "Moritz Hoffmann",
@@ -90,6 +90,12 @@
       "title": "Special rules in T3 Code threads that an agent started",
       "description": "In a T3 Code delegate (delegate_task) refuse request_compaction and give no reminder and no own compaction, because T3 Code reports the task as finished when the turn ends; Claude Code's automatic compaction still runs. In a thread that another agent launched, send a request without resume back once. Off: these threads are treated like any other chat.",
       "default": true
+    },
+    "t3DelegateNotesAt": {
+      "type": "number",
+      "title": "T3 Code delegates: ask for notes from this context size, in tokens",
+      "description": "In a T3 Code delegate, from this context size on, a note asks the agent to update its notes file and keep working, before Claude Code compacts automatically; again after every 50,000 tokens of growth, and anew after a compaction. 0 = off. Needs t3ThreadRules.",
+      "default": 150000
     }
   },
   "homepage": "https://github.com/xuio/claude-self-compact",
