@@ -1,6 +1,6 @@
 {
   "name": "self-compact",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Lets Claude compact its own context (a real /compact: the chat history stays visible), carry text verbatim across it and resume itself",
   "author": {
     "name": "Moritz Hoffmann",
@@ -84,6 +84,12 @@
       "title": "Drop the resume prompt after this many tool calls",
       "description": "When another message starts the turn after a compaction first, the resume prompt is sent when that turn ends, unless the main agent made at least this many tool calls in it (then the next step was done there). Keep it above the calls your orientation after a compaction takes. 0 = always send it at once, as before 0.6.1.",
       "default": 10
+    },
+    "t3ThreadRules": {
+      "type": "boolean",
+      "title": "Special rules in T3 Code threads that an agent started",
+      "description": "In a T3 Code delegate (delegate_task) refuse request_compaction and give no reminder and no own compaction, because T3 Code reports the task as finished when the turn ends; Claude Code's automatic compaction still runs. In a thread that another agent launched, send a request without resume back once. Off: these threads are treated like any other chat.",
+      "default": true
     }
   },
   "homepage": "https://github.com/xuio/claude-self-compact",

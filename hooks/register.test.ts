@@ -2174,3 +2174,82 @@ test('reply first: T3 Code t3_submit_output counts as a delivered result unless 
   expect(seen.compacts).toBe(1)
   expect(asks(seen).length).toBe(1)
 })
+
+// 0.8.0: T3 Code threads that an agent started, told apart by T3CODE_THREAD_ID.
+const DELEGATE = { T3CODE_THREAD_ID: 'thread:delegated-task:command%3Amcp%3Ax' }
+const LAUNCHED = { T3CODE_THREAD_ID: 'mcp:launch:0123abcd' }
+const t3Sizes = { remindAtTokens: 100_000, autoCompactAtTokens: 150_000 }
+
+async function t3Turn($: Parameters<TestBody>[0], calls: () => Promise<void>) {
+  await $.turn.start({ turnId: 'T1' } as never)
+  await calls()
+  await $.turn.complete({ turnId: 'T1', answer: 'done', reason: 'answer', isAborted: false } as never)
+}
+
+test('T3 Code delegate: a request is refused, blocks no tool and starts no compaction', async ($, on) => {
+  const seen = world(on, {}, false, DELEGATE)
+  await t3Turn($, async () => {
+    const res = JSON.stringify(await $.tool.call({ tool: TOOL, resume: 'go on' } as never))
+    expect(res).toContain('T3 Code delegate thread')
+    expect(res).toContain('keep working')
+    await $.tool.call({ tool: WORK } as never)
+  })
+  await seen.clock.advance(5000)
+  expect(seen.ran).toEqual([WORK])
+  expect(seen.compacts).toBe(0)
+  expect(seen.commands).toEqual([])
+  expect(seen.prompts).toEqual([])
+})
+
+test('T3 Code delegate: no reminder and no own compaction', { options: t3Sizes }, async ($, on) => {
+  const seen = world(on, {}, false, DELEGATE)
+  seen.usage = 180_000
+  await t3Turn($, async () => {
+    expect(JSON.stringify(await $.tool.call({ tool: WORK } as never))).not.toContain('self-compact')
+  })
+  await seen.clock.advance(5000)
+  expect(seen.compacts).toBe(0)
+})
+
+test('T3 Code: an ordinary thread still gets the reminder and the own compaction', { options: t3Sizes }, async ($, on) => {
+  const seen = world(on, {}, false, { T3CODE_THREAD_ID: 'import:claudeAgent:abc' })
+  seen.usage = 180_000
+  await t3Turn($, async () => {
+    expect(JSON.stringify(await $.tool.call({ tool: WORK } as never))).toContain('self-compact')
+  })
+  await seen.clock.advance(5000)
+  expect(seen.compacts).toBe(1)
+})
+
+test('T3 Code delegate: the automatic compaction still gets alwaysCarry', { options: { alwaysCarry: 'Re-read NOTES.md' } }, async ($, on) => {
+  world(on, {}, false, DELEGATE)
+  const res = await $.session.compact({ trigger: 'auto', messages: [hello] })
+  if (!res.messages) throw new Error('skipped')
+  expect(res.messages[1]?.text).toContain('Re-read NOTES.md')
+})
+
+test('T3 Code delegate: the reminder point says that no reminder comes', { options: t3Sizes }, async ($, on) => {
+  world(on, {}, false, DELEGATE)
+  const res = await $.tool.call({ tool: 'mcp__self-compact__compaction_reminder' } as never)
+  expect(JSON.stringify(res)).toContain('no compaction reminder comes here')
+})
+
+test('T3 Code launched thread: a request without resume is sent back once per turn', async ($, on) => {
+  world(on, {}, false, LAUNCHED)
+  await $.turn.start({ turnId: 'T1' } as never)
+  const first = JSON.stringify(await $.tool.call({ tool: TOOL, carry: 'x' } as never))
+  const second = JSON.stringify(await $.tool.call({ tool: TOOL, carry: 'x' } as never))
+  expect(first).toContain('Not scheduled')
+  expect(first).toContain('resume')
+  expect(second).toContain('Compaction scheduled')
+})
+
+test('T3 Code launched thread: a request with resume is accepted at once', async ($, on) => {
+  world(on, {}, false, LAUNCHED)
+  expect(JSON.stringify(await $.tool.call({ tool: TOOL, resume: 'go on' } as never))).toContain('Compaction scheduled')
+})
+
+test('t3ThreadRules off: a delegate is treated like any other chat', { options: { t3ThreadRules: false } }, async ($, on) => {
+  world(on, {}, false, DELEGATE)
+  expect(JSON.stringify(await $.tool.call({ tool: TOOL } as never))).toContain('Compaction scheduled')
+})

@@ -271,6 +271,7 @@ Set with `/config` (or `pluginConfigs` in `settings.json`):
 | `blockToolsAfterRequest` | true | While a request waits, refuse the main agent's other tool calls. `false`: only remind. |
 | `allowAfterRequest` | empty | Tool names, separated by commas, that stay allowed while a request waits. A trailing `*` matches a prefix: `SendMessage, mcp__notes__*`. |
 | `askForReply` | true | When a turn that a person's message started ends with a request, no `resume` and no reply of 200 characters or more in the chat, ask for the reply first and compact when that turn ends. `false`: compact at once, as before 0.7.1. See "The reply comes first". |
+| `t3ThreadRules` | true | In a T3 Code delegate, refuse requests and give no reminder and no own compaction; in a thread that another agent launched, send a request without `resume` back once. See "T3 Code notes". |
 | `burstLimit` | 0 | Most self-compactions per window in one session. 0 = no limit. |
 | `burstWindowMinutes` | 30 | The window `burstLimit` counts over. |
 | `minContextTokens` | 0 | Smallest context worth compacting. 0 = no check. |
@@ -299,6 +300,17 @@ or `~/` path when the same text should apply everywhere.
 
 ### T3 Code notes
 
+- **Delegates do not compact themselves** (`t3ThreadRules`, on by default). A T3 Code delegate
+  (`delegate_task`) is a full Claude session of its own, so Claude Code does not mark it as a
+  sub-agent. But T3 Code reports its task as finished to the parent when its turn ends, and a
+  compaction needs the turn to end. The plugin reads `T3CODE_THREAD_ID`; where it starts with
+  `thread:delegated-task:`, `request_compaction` is refused with the advice to keep notes and
+  work on, and `remindAtTokens` and `autoCompactAtTokens` do nothing. Claude Code's automatic
+  compaction runs inside the turn and is not touched, so leave it on; `alwaysInstructions` and
+  `alwaysCarry` apply to it where the plugin's hook runs.
+- **Launched threads need a next step.** In a thread that another agent launched
+  (`t3_thread_launch`, ids that start with `mcp:launch:`), a request without `resume` is sent
+  back once per turn; the same call again is accepted, for work that is finished.
 - **Auto-compact window**: T3 Code's Claude provider setting **Auto-compact after**
   (`autoCompactWindow`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and overrides `settings.json`.
   Keep it well above `remindAtTokens` / `autoCompactAtTokens` (or leave it empty to inherit
@@ -373,6 +385,13 @@ The log is a debugging aid, not a record.
 
 ## Changes since 0.3.2
 
+**0.8.0: T3 Code delegates keep working.** A delegate that compacted itself ended its turn, and
+T3 Code reported the unfinished task as completed to the parent (seen in 13 self-compactions of
+12 delegates, with and without `resume`); often the plugin's own reminder had asked for it.
+Delegates are now treated like sub-agents: requests are refused, and there is no reminder and no
+own compaction. In threads that another agent launched, a request without `resume` is sent back
+once. The new option `t3ThreadRules` (on by default) switches both off.
+
 **0.7.2: T3 Code support.** `mod.log` now follows `CLAUDE_CONFIG_DIR` when set (such as T3 Code's
 custom Claude `homePath`), falling back to `~/.claude/self-compact/mod.log`. `askForReply`
 recognizes replies sent through T3 Code's `mcp__t3-code__send_to_user` and workflow outputs
@@ -444,7 +463,7 @@ often did not.
   vanished without a word; Claude could believe its context had been compacted.
 - **Log lines carry the session id**, and one session's lines no longer overwrite each other.
 
-All of this is covered by the tests in `hooks/register.test.ts` (124 tests), with one gap: the
+All of this is covered by the tests in `hooks/register.test.ts` (132 tests), with one gap: the
 path where the plugin's own prompt fails with an error has no test (the test engine cannot make
 a prompt fail). The reminder at `remindAtTokens` has since run in live sessions. Ending a turn
 from the plugin, the plugin's own compaction, the instructions file, the reminder point per

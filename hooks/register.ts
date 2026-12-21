@@ -89,6 +89,13 @@ import type { EngineInterface as Engine, Register, SessionMessage } from 'claude
 // refused like any other tool while a request waits). After a change the next tool
 // result or prompt is checked against the new point. A chat's value goes when the
 // chat was not used for CHAT_KEEP_MS.
+// T3 Code threads (told apart by T3CODE_THREAD_ID; t3ThreadRules, on by default). T3 Code
+// reports a delegate's run as finished as soon as its turn ends, and a compaction needs the
+// turn to end: a delegate that compacts itself hands back unfinished work. So a delegate
+// (delegate_task) is treated like a sub-agent: its request is refused, it gets no reminder
+// and no own compaction, and the host's automatic compaction, which runs inside the turn,
+// keeps its context in bounds. A thread another agent launched (t3_thread_launch) may be
+// used by a person too: it can compact, but a request without resume is sent back once.
 // Every decision is logged to $CLAUDE_CONFIG_DIR/self-compact/mod.log (or
 // ~/.claude/self-compact/mod.log when CLAUDE_CONFIG_DIR is unset) with the session id.
 // Only failures show in the transcript; routine steps go to the debug log.
@@ -128,6 +135,9 @@ const PROBE = 200 // how much of it is looked for in the chat, to find where the
 // instead of (or in addition to) plain assistant text.
 const T3_SEND_TO_USER = 'mcp__t3-code__send_to_user'
 const T3_SUBMIT_OUTPUT = 'mcp__t3-code__t3_submit_output'
+// How the ids of T3 Code threads that an agent started begin (T3CODE_THREAD_ID).
+const T3_DELEGATE = 'thread:delegated-task:'
+const T3_LAUNCHED = 'mcp:launch:'
 // The kinds of prompt a person wrote: typed at the terminal, sent from a phone or the web,
 // through an SDK host (the desktop app is one), a channel or a ping from Slack, the
 // follow-up to their own action in the app (a button), or one the engine could not
@@ -171,11 +181,13 @@ type Config = {
   allowAfter: string[]
   resumeSkip: number
   askReply: boolean
+  t3Rules: boolean
 }
 
 let cfg: Config = {
   resumeSkip: 10,
   askReply: true,
+  t3Rules: true,
   remindAt: 0,
   autoAt: 0,
   minIntervalMs: 0,
@@ -204,6 +216,7 @@ let stale: Resume | undefined  // a sent resume prompt that was dropped before i
 // The last prompt a person wrote that started a main-loop turn, and that turn (IDLE until it starts).
 let asked: { text: string; turn: string } | undefined
 let ask: { text: string; job: Job } | undefined // the reply prompt that was sent, and the request it holds
+let resumeAsked: string | undefined // the turn whose request without resume was sent back (T3 launched threads)
 let startedBy: string | undefined // who sent the last prompt that arrived while no turn was open (for the log)
 const warned = new Set<string>() // log lines written once per session
 let logTail: Promise<void> = Promise.resolve()
@@ -307,6 +320,23 @@ const SUBAGENT_REFUSAL =
   'is filling up, write your state to your notes file, report to the agent that started you ' +
   'and end your turn.'
 
+const DELEGATE_REFUSAL =
+  'Refused: this is a T3 Code delegate thread. A compaction needs your turn to end, and T3 Code ' +
+  'reports your task as finished to the agent that started you as soon as it ends. Nothing was ' +
+  'scheduled or changed. Do not end your turn for this: write your state to your notes file and ' +
+  'keep working until the task is done. If your context fills up, Claude Code compacts it ' +
+  'automatically inside the turn and you go on from there.'
+
+const DELEGATE_POINT =
+  'This is a T3 Code delegate thread: no compaction reminder comes here, whatever the reminder ' +
+  'point, because a compaction would end the turn and T3 Code would report the task as finished.'
+
+const RESUME_WANTED =
+  'Not scheduled: another agent launched this T3 Code thread, and you gave no `resume`. After the ' +
+  'compaction this thread would stand still, and that agent may take the ended turn for finished ' +
+  'work. If work is left, call request_compaction again with `resume` set to the next step. If the ' +
+  'work is finished and reported, call it again as it was: it is then accepted.'
+
 // Beside a tool result or a prompt, from the reminder point on (`point`: its size,
 // and whether it is this chat's own): once per turn, and `again` in the same turn
 // after the context grew by REMIND_STEP.
@@ -399,6 +429,13 @@ const carryMessage = (text: string): SessionMessage => ({
     'block disagree, this block is right:\n\n' + text + '\n</self-compact-carry>',
   toolUses: [],
 })
+
+// Which kind of agent-started T3 Code thread this session runs in, if any.
+async function t3Kind($: Engine): Promise<'delegate' | 'launched' | undefined> {
+  if (!cfg.t3Rules) return undefined
+  const id = str(await $.env.get('T3CODE_THREAD_ID').catch(() => undefined))
+  return id?.startsWith(T3_DELEGATE) ? 'delegate' : id?.startsWith(T3_LAUNCHED) ? 'launched' : undefined
+}
 
 async function logPath($: Engine) {
   const home = str(await $.env.get('HOME').catch(() => undefined))
@@ -549,6 +586,7 @@ async function markAuto($: Engine) {
 // The remindAtTokens note for `turn`, or undefined: once per turn, and again in
 // the same turn each time the context has grown by REMIND_STEP since the last note.
 async function reminder($: Engine, turn: string): Promise<string | undefined> {
+  if ((await t3Kind($)) === 'delegate') return undefined
   const seq = chatSeq
   const point = await remindPoint($)
   const context = point.tokens ? await contextNow($) : undefined
@@ -707,6 +745,7 @@ async function pointAnswer($: Engine, given: string | undefined, by: 'command' |
   const context = await contextNow($)
   const changed = !('show' in wish)
   const tail = [
+    (await t3Kind($)) === 'delegate' && DELEGATE_POINT,
     unsaved !== undefined &&
       `It could not be written to the plugin's store (${unsaved}), so it holds only until this session restarts or the plugin reloads.`,
     context
@@ -1044,6 +1083,7 @@ async function holdAuto($: Engine, tokens: number) {
 // turn, at most one per AUTO_GAP_MS, and not while held.
 async function autoCompact($: Engine, e: { turnId: string; reason: string; isAborted: boolean }) {
   if (!cfg.autoAt || scheduled) return
+  if ((await t3Kind($)) === 'delegate') return
   const context = await contextNow($)
   const unmeasured = autoUnmeasured
   autoUnmeasured = false
@@ -1087,6 +1127,7 @@ export const register: Register = (on, options) => {
     allowAfter: (str(options.allowAfterRequest) ?? '').split(/[\s,]+/).filter(Boolean),
     resumeSkip: Math.floor(num(options.resumeSkipAfterToolCalls, 10)),
     askReply: options.askForReply !== false && options.askForReply !== 'false',
+    t3Rules: options.t3ThreadRules !== false && options.t3ThreadRules !== 'false',
   }
   const limits = [
     cfg.burstLimit && `after ${cfg.burstLimit} self-compactions within ${cfg.burstWindowMs / 60_000} min`,
@@ -1100,10 +1141,14 @@ export const register: Register = (on, options) => {
       const given = str(options[name])?.length ?? 0
       if (given > MAX_TEXT) await log($, `option ${name} is ${given} characters; only the first ${MAX_TEXT} are used`, true)
     }
+    const kind = await t3Kind($)
     await $.tool.register({
       name: TOOL,
-      description:
-        'Compact your own context (the same as the user typing /compact; the visible chat ' +
+      description: kind === 'delegate'
+        ? 'Not available in this thread: it is a T3 Code delegate, and a compaction would end the ' +
+          'turn, which T3 Code reports as a finished task. Every call is refused. Keep your state in ' +
+          'a notes file and work on; Claude Code compacts the context automatically inside the turn.'
+        : 'Compact your own context (the same as the user typing /compact; the visible chat ' +
         'history is kept). The compaction runs right after your current turn ends, so call ' +
         'this as the last action of a turn. A reply this turn owes the user comes before the ' +
         'call: write it in full as text in the chat (what you wrote to a file is not shown ' +
@@ -1128,6 +1173,9 @@ export const register: Register = (on, options) => {
             'yours is refused until the compaction has run. '
           : '') +
         'Only the main agent can call it; a sub-agent is refused.' +
+        (kind === 'launched'
+          ? ' Another agent launched this T3 Code thread: give `resume` unless your work is finished and reported.'
+          : '') +
         (cfg.instructionsFile
           ? ` An instructions file is configured (${cfg.instructionsFile}); its text goes into the ` +
             'summary instructions of every compaction, so leave `instructions` out unless this ' +
@@ -1198,6 +1246,11 @@ export const register: Register = (on, options) => {
       await log($, `refused: request from sub-agent ${input.agentId.slice(0, 12)}`)
       return { result: SUBAGENT_REFUSAL }
     }
+    const kind = await t3Kind($)
+    if (kind === 'delegate') {
+      await log($, 'refused: request in a T3 Code delegate thread')
+      return { result: DELEGATE_REFUSAL }
+    }
     if (running) return { result: 'Not changed: the compaction is already running.' }
     const replaced = pending !== undefined
     const stays = replaced ? ' The request you made before stays scheduled as it was.' : ''
@@ -1239,6 +1292,11 @@ export const register: Register = (on, options) => {
             `${kilo(cfg.minContextTokens)} (minContextTokens). A compaction now would free almost nothing; keep working.`,
         }
       }
+    }
+    if (kind === 'launched' && !str(input.resume) && resumeAsked !== (openTurn ?? IDLE)) {
+      resumeAsked = openTurn ?? IDLE
+      await log($, 'sent back once: request without resume in a T3 Code thread that an agent launched')
+      return { result: RESUME_WANTED + stays }
     }
     pending = {
       instructions: str(input.instructions),
