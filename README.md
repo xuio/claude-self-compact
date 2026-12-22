@@ -303,10 +303,12 @@ or `~/` path when the same text should apply everywhere.
 
 - **Delegates do not compact themselves** (`t3ThreadRules`, on by default). A T3 Code delegate
   (`delegate_task`) is a full Claude session of its own, so Claude Code does not mark it as a
-  sub-agent. But T3 Code reports its task as finished to the parent when its turn ends, and a
-  compaction needs the turn to end. The plugin reads `T3CODE_THREAD_ID`; where it starts with
-  `thread:delegated-task:`, `request_compaction` is refused with the advice to keep notes and
-  work on, and `remindAtTokens` and `autoCompactAtTokens` do nothing. Claude Code's automatic
+  sub-agent. But when its turn ends, T3 Code reports its task as finished to the parent and
+  closes the Claude process a moment later, while a compaction only starts once the turn has
+  ended: it dies halfway, and its `carry` and `resume` are lost. The plugin reads
+  `T3CODE_THREAD_ID`; where it starts with `thread:delegated-task:` (a delegate of this machine)
+  or `mcp:launch:` (one started from another machine), `request_compaction` is refused with the
+  advice to keep notes and work on, and `remindAtTokens` and `autoCompactAtTokens` do nothing. Claude Code's automatic
   compaction runs inside the turn and is not touched, so leave it on; `alwaysInstructions` and
   `alwaysCarry` apply to it where the plugin's hook runs.
 - **Delegates are prepared for the automatic compaction.** From `t3DelegateNotesAt` (150k) on, a
@@ -317,8 +319,15 @@ or `~/` path when the same text should apply everywhere.
   gets a line `compacted (auto, T3 delegate) <before> -> <after> tokens`. The brief is kept in
   memory, so after a restart of the session only prompts since then are known.
 - **Launched threads need a next step.** In a thread that another agent launched
-  (`t3_thread_launch`, ids that start with `mcp:launch:`), a request without `resume` is sent
-  back once per turn; the same call again is accepted, for work that is finished.
+  (`t3_thread_launch`, ids of the form `mcp:<uuid>`), a request without `resume` is sent
+  back once per turn; the same call again is accepted, for work that is finished. T3 Code can
+  also give a launched thread an `mcp:launch:` id (a launch with a request id). The plugin cannot
+  tell it from a delegate and treats it as one: it does not compact itself, and the automatic
+  compaction still works.
+- **Auto-settle on merge can cut off a compaction.** With this T3 Code setting on, a thread whose
+  pull request was just merged is settled when its turn ends, which closes the Claude process in
+  the same way, in ordinary threads too. The plugin cannot see this coming. If you let threads
+  compact themselves after a merge, switch the setting off.
 - **Auto-compact window**: T3 Code's Claude provider setting **Auto-compact after**
   (`autoCompactWindow`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and overrides `settings.json`.
   Keep it well above `remindAtTokens` / `autoCompactAtTokens` (or leave it empty to inherit
@@ -392,6 +401,12 @@ session are written in order, but two sessions logging at the same moment can lo
 The log is a debugging aid, not a record.
 
 ## Changes since 0.3.2
+
+**0.9.1: T3 Code delegates started from another machine are recognized.** Their thread ids start
+with `mcp:launch:`, which 0.8.0 and 0.9.0 took for launched threads, so they were still allowed
+to compact themselves. T3 Code closed the session about 0.2 s after the turn ended, and the
+compaction was lost with its `carry` and `resume`. They now get the same treatment as local
+delegates. Launched threads are recognized by `mcp:<uuid>`.
 
 **0.9.0: T3 Code delegates are prepared for the automatic compaction.** A delegate is asked to
 save its notes from 150k tokens on (`t3DelegateNotesAt`), finds its brief verbatim after the
@@ -475,7 +490,7 @@ often did not.
   vanished without a word; Claude could believe its context had been compacted.
 - **Log lines carry the session id**, and one session's lines no longer overwrite each other.
 
-All of this is covered by the tests in `hooks/register.test.ts` (137 tests), with one gap: the
+All of this is covered by the tests in `hooks/register.test.ts` (141 tests), with one gap: the
 path where the plugin's own prompt fails with an error has no test (the test engine cannot make
 a prompt fail). The reminder at `remindAtTokens` has since run in live sessions. Ending a turn
 from the plugin, the plugin's own compaction, the instructions file, the reminder point per

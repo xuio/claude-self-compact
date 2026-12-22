@@ -90,16 +90,19 @@ import type { EngineInterface as Engine, Register, SessionMessage } from 'claude
 // result or prompt is checked against the new point. A chat's value goes when the
 // chat was not used for CHAT_KEEP_MS.
 // T3 Code threads (told apart by T3CODE_THREAD_ID; t3ThreadRules, on by default). T3 Code
-// reports a delegate's run as finished as soon as its turn ends, and a compaction needs the
-// turn to end: a delegate that compacts itself hands back unfinished work. So a delegate
-// (delegate_task) is treated like a sub-agent: its request is refused, it gets no reminder
+// reports a delegate's run as finished as soon as its turn ends, and closes its Claude process
+// a moment later (seen: 0.2 s), while a compaction only starts once the turn has ended: a
+// delegate that compacts itself hands back unfinished work, and the compaction dies halfway,
+// with its carry and resume. So a delegate (delegate_task, from this machine or another one)
+// is treated like a sub-agent: its request is refused, it gets no reminder
 // and no own compaction, and the host's automatic compaction, which runs inside the turn,
 // keeps its context in bounds. For that compaction the delegate is prepared: from
 // t3DelegateNotesAt tokens on, a note beside a tool result asks it to save its state and
 // keep working (again after NOTES_STEP of growth, and anew after a compaction), and after
 // the summary it finds its brief (the prompt that began its work, and the latest one)
-// verbatim, with the advice to read its notes and go on. A thread another agent launched (t3_thread_launch) may be
-// used by a person too: it can compact, but a request without resume is sent back once.
+// verbatim, with the advice to read its notes and go on. A thread another agent launched
+// (t3_thread_launch) may be used by a person too: it can compact, but a request without resume
+// is sent back once.
 // Every decision is logged to $CLAUDE_CONFIG_DIR/self-compact/mod.log (or
 // ~/.claude/self-compact/mod.log when CLAUDE_CONFIG_DIR is unset) with the session id.
 // Only failures show in the transcript; routine steps go to the debug log.
@@ -139,9 +142,13 @@ const PROBE = 200 // how much of it is looked for in the chat, to find where the
 // instead of (or in addition to) plain assistant text.
 const T3_SEND_TO_USER = 'mcp__t3-code__send_to_user'
 const T3_SUBMIT_OUTPUT = 'mcp__t3-code__t3_submit_output'
-// How the ids of T3 Code threads that an agent started begin (T3CODE_THREAD_ID).
-const T3_DELEGATE = 'thread:delegated-task:'
-const T3_LAUNCHED = 'mcp:launch:'
+// How the ids of T3 Code threads that an agent started begin (T3CODE_THREAD_ID). A delegate
+// started from another machine runs in an `mcp:launch:<hash>` thread. T3 Code can give such an
+// id to a launched thread too (a launch with a request id), and nothing here tells the two
+// apart; it then counts as a delegate, which costs it only its own compactions. Other launched
+// threads are `mcp:<uuid>`.
+const T3_DELEGATES = ['thread:delegated-task:', 'mcp:launch:']
+const T3_LAUNCHED = 'mcp:'
 const NOTES_STEP = 50_000 // a delegate's save-your-notes note comes again after this much growth
 // The kinds of prompt a person wrote: typed at the terminal, sent from a phone or the web,
 // through an SDK host (the desktop app is one), a channel or a ping from Slack, the
@@ -330,11 +337,12 @@ const SUBAGENT_REFUSAL =
   'and end your turn.'
 
 const DELEGATE_REFUSAL =
-  'Refused: this is a T3 Code delegate thread. A compaction needs your turn to end, and T3 Code ' +
-  'reports your task as finished to the agent that started you as soon as it ends. Nothing was ' +
-  'scheduled or changed. Do not end your turn for this: write your state to your notes file and ' +
-  'keep working until the task is done. If your context fills up, Claude Code compacts it ' +
-  'automatically inside the turn and you go on from there.'
+  'Refused: this is a T3 Code delegate thread. A compaction needs your turn to end, and as soon as ' +
+  'it ends T3 Code reports your task as finished to the agent that started you and closes this ' +
+  'session, so the compaction would never finish. Nothing was scheduled or changed. Do not end ' +
+  'your turn for this: write your state to your notes file and keep working until the task is ' +
+  'done. If your context fills up, Claude Code compacts it automatically inside the turn and you ' +
+  'go on from there.'
 
 const notesNote = (tokens: number) =>
   `self-compact: your context holds ${kilo(tokens)} tokens. Claude Code will compact it automatically ` +
@@ -362,7 +370,8 @@ const delegateCarry = () =>
 
 const DELEGATE_POINT =
   'This is a T3 Code delegate thread: no compaction reminder comes here, whatever the reminder ' +
-  'point, because a compaction would end the turn and T3 Code would report the task as finished.'
+  'point, because a compaction would end the turn, and T3 Code would then report the task as ' +
+  'finished and close the session.'
 
 const RESUME_WANTED =
   'Not scheduled: another agent launched this T3 Code thread, and you gave no `resume`. After the ' +
@@ -467,7 +476,9 @@ const carryMessage = (text: string): SessionMessage => ({
 async function t3Kind($: Engine): Promise<'delegate' | 'launched' | undefined> {
   if (!cfg.t3Rules) return undefined
   const id = str(await $.env.get('T3CODE_THREAD_ID').catch(() => undefined))
-  return id?.startsWith(T3_DELEGATE) ? 'delegate' : id?.startsWith(T3_LAUNCHED) ? 'launched' : undefined
+  if (!id) return undefined
+  if (T3_DELEGATES.some((start) => id.startsWith(start))) return 'delegate'
+  return id.startsWith(T3_LAUNCHED) ? 'launched' : undefined
 }
 
 async function logPath($: Engine) {
@@ -1196,7 +1207,8 @@ export const register: Register = (on, options) => {
       name: TOOL,
       description: kind === 'delegate'
         ? 'Not available in this thread: it is a T3 Code delegate, and a compaction would end the ' +
-          'turn, which T3 Code reports as a finished task. Every call is refused. Keep your state in ' +
+          'turn: T3 Code then reports the task as finished and closes the session before the ' +
+          'compaction is done. Every call is refused. Keep your state in ' +
           'a notes file and work on; Claude Code compacts the context automatically inside the turn.'
         : 'Compact your own context (the same as the user typing /compact; the visible chat ' +
         'history is kept). The compaction runs right after your current turn ends, so call ' +

@@ -2177,7 +2177,8 @@ test('reply first: T3 Code t3_submit_output counts as a delivered result unless 
 
 // 0.8.0: T3 Code threads that an agent started, told apart by T3CODE_THREAD_ID.
 const DELEGATE = { T3CODE_THREAD_ID: 'thread:delegated-task:command%3Amcp%3Ax' }
-const LAUNCHED = { T3CODE_THREAD_ID: 'mcp:launch:0123abcd' }
+const REMOTE = { T3CODE_THREAD_ID: 'mcp:launch:0123abcd' } // a delegate started from another machine
+const LAUNCHED = { T3CODE_THREAD_ID: 'mcp:6f1c2b34-5d6e-4f70-8a9b-0c1d2e3f4a5b' }
 const t3Sizes = { remindAtTokens: 100_000, autoCompactAtTokens: 150_000 }
 
 async function t3Turn($: Parameters<TestBody>[0], calls: () => Promise<void>) {
@@ -2313,4 +2314,53 @@ test('T3 Code: an ordinary thread gets no brief after a compaction', async ($, o
   await $.prompt.submit({ text: 'BRIEF: fix the parser', origin: { kind: 'sdk' } } as never)
   const res = await $.session.compact({ trigger: 'auto', messages: [hello] })
   expect(res.messages?.length).toBe(1)
+})
+
+// 0.9.1: a delegate started from another machine has an `mcp:launch:` id.
+test('T3 Code remote delegate: a request is refused and starts no compaction', async ($, on) => {
+  const seen = world(on, {}, false, REMOTE)
+  await t3Turn($, async () => {
+    const res = JSON.stringify(await $.tool.call({ tool: TOOL, carry: 'x', resume: 'go on' } as never))
+    expect(res).toContain('T3 Code delegate thread')
+    expect(res).toContain('closes this session')
+    await $.tool.call({ tool: WORK } as never)
+  })
+  await seen.clock.advance(5000)
+  expect(seen.ran).toEqual([WORK])
+  expect(seen.compacts).toBe(0)
+  expect(seen.commands).toEqual([])
+  expect(seen.prompts).toEqual([])
+})
+
+test('T3 Code remote delegate: no reminder and no own compaction, but the save-your-notes note', { options: t3Sizes }, async ($, on) => {
+  const seen = world(on, {}, false, REMOTE)
+  seen.usage = 180_000
+  await t3Turn($, async () => {
+    const res = await worked($)
+    expect(res).not.toContain('call request_compaction')
+    expect(res).toContain(SAVE)
+  })
+  await seen.clock.advance(5000)
+  expect(seen.compacts).toBe(0)
+})
+
+test('T3 Code remote delegate: the brief follows the summary of an automatic compaction', async ($, on) => {
+  const seen = world(on, {}, false, REMOTE)
+  await $.prompt.submit({ text: 'BRIEF: fix the parser', origin: { kind: 'sdk' } } as never)
+  await $.turn.start({ turnId: 'T1' } as never)
+  const res = await $.session.compact({ trigger: 'auto', messages: [hello] })
+  expect(res.messages?.[1]?.text).toContain('BRIEF: fix the parser')
+  expect(JSON.stringify(seen.logs)).toContain('compacted (auto, T3 delegate)')
+})
+
+test('T3 Code launched thread: it still gets the reminder and the own compaction', { options: t3Sizes }, async ($, on) => {
+  const seen = world(on, {}, false, LAUNCHED)
+  seen.usage = 180_000
+  await t3Turn($, async () => {
+    const res = await worked($)
+    expect(res).toContain('self-compact')
+    expect(res).not.toContain(SAVE)
+  })
+  await seen.clock.advance(5000)
+  expect(seen.compacts).toBe(1)
 })
